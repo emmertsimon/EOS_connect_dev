@@ -61,6 +61,7 @@ from interfaces.state_source import (
 from interfaces.evcc_entities import connection_for, connections_from_section
 from loads import api as loads_api
 from loads import mqtt_topics as managed_load_topics
+from interfaces import mqtt_forecast_topics
 from loads.manager import ManagedLoadManager, ManagedLoadSources
 from config_web import ConfigWebModule
 
@@ -549,6 +550,8 @@ feed_in_config = {
     "data_path": price_config.get("feed_in_data_path", "attributes.data"),
     "data_token": price_config.get("feed_in_data_token", ""),
     "value_unit": price_config.get("feed_in_value_unit", "EUR/kWh"),
+    # Stromligning: 'supplierId' or 'supplierId/productId' (production agreement)
+    "token": price_config.get("feed_in_token", ""),
 }
 
 feed_in_price_interface = interface_factory.create_feed_in_price_interface(
@@ -852,6 +855,15 @@ if load_manager.enabled_ids():
 else:
     BOOT.skip("load_sensors", "no managed loads configured")
 
+# The plan as time series (#106): opt-in, a few kilobytes per series and run.
+PUBLISH_FORECAST_SERIES = bool(
+    config_manager.config["mqtt"].get("publish_forecast_series", False)
+)
+if PUBLISH_FORECAST_SERIES:
+    mqtt_interface.register_topics(
+        mqtt_forecast_topics.build_topics(price_interface.get_price_currency())
+    )
+
 
 # Callback functions for event handling
 def charging_state_callback(new_state):
@@ -1151,6 +1163,9 @@ def create_optimize_request():
         einspeiseverguetung_euro_pro_wh = (
             feed_in_price_interface.get_current_feedin_prices()
         )
+        feed_in_price_interface.check_currency_match(
+            price_interface.src, price_interface.get_price_currency()
+        )
         slots_per_hour = 3600 // time_frame_base
         gesamtlast = load_interface.get_load_profile(EOS_TGT_DURATION * slots_per_hour)
         # Managed loads join the household profile here, and nowhere else. Applied
@@ -1256,6 +1271,15 @@ def create_optimize_request():
         wechselrichter_object = {
             "max_power_wh": config_manager.config["inverter"]["max_pv_charge_rate"],
         }
+        # The grid charge rate caps the planned grid charge on its own, apart from the
+        # battery's limit, which still holds for PV charging (#390). Left out at 0:
+        # EOS reads 0 as "no AC charging at all". The EOS backend drops the key for a
+        # server that does not know it.
+        max_grid_charge_rate = config_manager.config["inverter"].get(
+            "max_grid_charge_rate", 0
+        )
+        if max_grid_charge_rate and max_grid_charge_rate > 0:
+            wechselrichter_object["max_ac_charge_power_w"] = max_grid_charge_rate
         if eos_interface.is_eos_version_at_least("0.0.2"):
             wechselrichter_object = {
                 "device_id": "inverter1",
@@ -1733,6 +1757,9 @@ class OptimizationScheduler:
                 e,
             )
             self._last_avg_runtime = 120
+        # A schedule only arrives when a run ends, so how long runs take is part of
+        # the gap between two schedules the load manager has to tolerate.
+        load_manager.scheduler_runtime = self._last_avg_runtime
 
         json_optimize_input["timestamp"] = datetime.now(time_zone).isoformat()
         self.last_request_response["request"] = json.dumps(
@@ -1795,6 +1822,15 @@ class OptimizationScheduler:
             setting_control_data(ac_charge_demand, dc_charge_demand, discharge_allowed)
             # Store the override array for API response
             self._last_dyn_override_array = dyn_override_array
+            if PUBLISH_FORECAST_SERIES:
+                mqtt_interface.update_publish_topics(
+                    mqtt_forecast_topics.build_values(
+                        optimized_response,
+                        json_optimize_input,
+                        time_frame_base,
+                        dyn_override_array,
+                    )
+                )
             # get recent evcc states
             base_control.set_current_evcc_charging_state(
                 evcc_interface.get_charging_state()
@@ -2057,6 +2093,9 @@ with BOOT.step("scheduler"):
     # shorter than the optimizer's cadence had the fallback planner publishing into
     # the household forecast on top of a solver that was merely about to run.
     load_manager.scheduler_interval = optimization_scheduler.update_interval
+    # The built-in solver keeps its runs to a share of the same cadence: a plan that
+    # takes longer than the interval arrives stale and leaves loads unscheduled.
+    eos_interface.set_scheduler_interval(optimization_scheduler.update_interval)
 
 
 def change_control_state():
@@ -2133,6 +2172,10 @@ def change_control_state():
             "battery/dyn_max_charge_power": {
                 "value": battery_interface.get_max_charge_power()
             },
+            "battery/stored_energy_price": {
+                "value": battery_interface.get_price_ct_per_kwh()
+            },
+            "battery/pv_share": {"value": battery_interface.get_pv_share()},
             "battery/soc_min": {"value": battery_interface.get_min_soc()},
             "battery/soc_max": {"value": battery_interface.get_max_soc()},
             "status": {"value": "online"},

@@ -59,13 +59,16 @@ def _split_points(text):
     return [p for p in (s.strip() for s in parts) if p]
 
 
-def parse_curve_points(text, max_charge_power_w):
+def parse_curve_points(text, max_charge_power_w):  # pylint: disable=too-many-branches
     """
     Parse the user's points into ``[(soc_percent, power_w), ...]``, sorted by SOC.
 
     Power may be given in W (the default), kW, or in % of *max_charge_power_w*.
     Values above the maximum charge power are capped to it - the curve can only
-    take power away, never add it. An empty text means "no points" and returns [].
+    take power away, never add it. An empty text means "no points" and returns [];
+    an empty point (a trailing separator, '0:6000,') is skipped. Each SOC may be
+    given once: a vertical step at one SOC is refused, two points half a percent
+    apart describe it.
 
     Raises:
         ChargingCurveError: with a message that names the offending point.
@@ -106,7 +109,13 @@ def parse_curve_points(text, max_charge_power_w):
         elif unit == "kw":
             power *= 1000.0
         if soc in points:
-            raise ChargingCurveError(f"SOC {soc:g} % is given twice")
+            # One power per SOC: a vertical step has no slope the plan could work
+            # with. A step a fraction of a percent wide does the same job.
+            low, high = (soc, soc + 0.5) if soc <= 99.5 else (soc - 0.5, soc)
+            raise ChargingCurveError(
+                f"SOC {soc:g} % is given twice - for a step, give the two powers half "
+                f"a percent apart, e.g. '{low:g}:{points[soc]:.0f}, {high:g}:{power:.0f}'"
+            )
         points[soc] = min(power, max_w) if max_w > 0 else power
 
     return sorted(points.items())
@@ -245,7 +254,10 @@ def concave_pieces(points, tolerance_w_per_percent=1e-6):
         segment_lines = []
         for k in range(first, last):
             line = (pts[k][0], pts[k][1], slopes[k])
-            if segment_lines and abs(segment_lines[-1][2] - line[2]) <= tolerance_w_per_percent:
+            if (
+                segment_lines
+                and abs(segment_lines[-1][2] - line[2]) <= tolerance_w_per_percent
+            ):
                 continue  # collinear with the previous segment
             segment_lines.append(line)
         result.append((pts[first][0], pts[last][0], segment_lines))
@@ -270,7 +282,7 @@ def envelope_exact_up_to(points, tolerance_w=1e-6):
     return 100.0
 
 
-def _support_line(inside, grid, truth):
+def _support_line(inside, grid, truth):  # pylint: disable=too-many-locals
     """
     The one line under the curve across *inside* that costs the least charging time.
 
@@ -293,7 +305,7 @@ def _support_line(inside, grid, truth):
         left, right = (pb - pa) / (sb - sa), (pc - pb) / (sc - sb)
         for step in range(1, 20):
             candidates.add((sb, pb, left + (right - left) * step / 20))
-    best = None
+    best_lost, best_line = None, None
     for s0, p0, slope in sorted(candidates):
         if any(p0 + slope * (soc - s0) > power + 1e-6 for soc, power in inside):
             continue
@@ -304,12 +316,12 @@ def _support_line(inside, grid, truth):
             for soc, power in zip(grid, truth)
             if lo <= soc <= hi
         )
-        if best is None or lost < best[0]:
-            best = (lost, (s0, p0, slope))
-    if best is None:  # cannot happen - the flat line through the lowest point fits
+        if best_lost is None or lost < best_lost:
+            best_lost, best_line = lost, (s0, p0, slope)
+    if best_line is None:  # cannot happen - the flat line through the lowest point fits
         low_soc, low_power = min(inside, key=lambda point: point[1])
         return [(low_soc, low_power, 0.0)]
-    return [best[1]]
+    return [best_line]
 
 
 def _piece_value(pieces, soc):
@@ -321,7 +333,26 @@ def _piece_value(pieces, soc):
     return min(p + k * (soc - s0) for s0, p, k in lines)
 
 
-def limited_pieces(points, max_pieces):
+def merge_shortfall(points, pieces, steps=2000):
+    """
+    How far *pieces* plan under the curve: ``(worst_w, at_soc_percent)``.
+
+    The pieces :func:`limited_pieces` returns follow the curve exactly where they are
+    unmerged and a single line under it where they are merged; this is the largest
+    gap between the two over the whole SOC range, ``(0.0, ...)`` when nothing was
+    merged. Sampled every 0.05 % - enough to find the gap at a knee to a few watts.
+    """
+    pts = full_range_points(points)
+    worst = (0.0, 100.0)
+    for j in range(steps + 1):
+        soc = 100.0 * j / steps
+        gap = curve_power_at(pts, soc) - _piece_value(pieces, soc)
+        if gap > worst[0]:
+            worst = (gap, soc)
+    return worst
+
+
+def limited_pieces(points, max_pieces):  # pylint: disable=too-many-locals
     """
     :func:`concave_pieces`, merged down to at most *max_pieces*.
 

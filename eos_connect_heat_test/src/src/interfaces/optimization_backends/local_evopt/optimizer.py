@@ -43,6 +43,9 @@ Modifications made for EOS_connect integration (adapted from main branch, ~2025-
   rather than s[0]; upstream's s[0] is the SOC *after* the first slot has
   charged or discharged, so the first slot fell out of the reported delta
 - Module is invoked in-process; no HTTP server needed
+- Added ChargeCurveConfig and the constraints that hold each slot's charge under the
+  battery's charging curve at the slot's average state of charge, with re-solves
+  where a non-concave curve needs binaries (see _refine_charge_curve)
 - Added ManagedLoadConfig and the variables, constraints and objective term that let
   the solver *place* a contingent load (pool heat pump, sauna, hot-water tank) rather
   than being handed it as fixed demand, so the battery and the load are decided together
@@ -177,7 +180,7 @@ def _resolve_cbc_solver(
     num_threads: Optional[int] = None,
     time_limit: Optional[float] = None,
     gapRel: Optional[float] = None,
-    gapAbs: Optional[float] = None,
+    gapAbs: Optional[float] = None,  # pylint: disable=invalid-name
 ) -> pulp.LpSolver:
     """
     Return a configured PuLP CBC solver bound to a verified-runnable binary.
@@ -206,7 +209,7 @@ class OptimizerSettings:
     # values (a constant there is pure slack). The charging-curve rounds use a much
     # tighter one of their own, see `CURVE_REFINE_GAP_REL`.
     gapRel: Optional[float] = 0.01
-    gapAbs: Optional[float] = None
+    gapAbs: Optional[float] = None  # pylint: disable=invalid-name
 
 
 @dataclass
@@ -222,6 +225,9 @@ class GridConfig:
     p_max_imp: Optional[float] = None
     p_max_exp: Optional[float] = None
     prc_p_exc_imp: Optional[float] = None
+    # Power in W the batteries can draw from the grid - the inverter's grid charge
+    # rate (EOS_connect extension). None = only the battery limits apply.
+    p_max_grid_charge: Optional[float] = None
 
 
 @dataclass
@@ -249,7 +255,8 @@ class BatteryConfig:
     charge_curve: Optional["ChargeCurveConfig"] = None
     # Wear per Wh charged, in currency/Wh (EOS_connect extension). Every Wh that goes in
     # comes out again and costs the battery a little of its life; without a price on
-    # that the model buys at 35 ct to sell back at 38, a cycle for a few cents. 0 = off.
+    # that the model cycles for any spread that beats the round-trip loss, however
+    # small - a full cycle's wear for a few cents. 0 = off.
     p_wear: float = 0.0
 
     def __post_init__(self):
@@ -301,8 +308,9 @@ class ThermalStoreConfig:
             has not been planned yet. Without that cap every plan ended by filling the
             store to its ceiling in its last hours. None is ``t_min``.
         terminal_eur_per_k: What a kelvin left in the store at the end of the horizon is
-            worth. None works it out from the price the battery's final charge is
-            valued at (the cheapest price ahead without a battery) and the mean COP.
+            worth. None works it out from the cheapest positive import price ahead
+            (what the battery's default terminal value uses too, see
+            ``Optimizer._terminal_price_eur_per_wh``) and the mean COP.
         penalty_eur_per_k_h: None works it out from the dearest price, high enough
             that the band is near-hard.
     """
@@ -433,12 +441,6 @@ class ManagedLoadConfig:
         min_runtime_slots: Shortest run the appliance may be started for. Above 1 this
             costs a binary per slot.
         urgent_wh: Energy that must be placed whatever it costs - frost protection.
-            A floor priced far above any tariff rather than a hard one, so a window or
-            an on/off run that cannot hold it costs a shortfall, not the whole plan.
-        must_wh: The same, counted only in ``must_slots``: the charge a store's soft
-            or hard limit calls for, due within its next window or right away. Takes
-            the place of ``urgent_wh`` where it is set.
-        must_slots: Per-slot mask of where ``must_wh`` counts; None for everywhere.
         committed_on_slots: Leading slots the appliance is already running through and
             may not be stopped in - the remainder of a minimum run begun under an
             earlier plan. Every plan is built from scratch, so without this the seam
@@ -451,7 +453,7 @@ class ManagedLoadConfig:
             A tie-breaker, not a cost of the plan: it is not reported.
         start_wear_eur: What one start costs in wear - a compressor has a budget of
             starts, not of hours. Priced like ``start_cost_eur`` but a real cost, so it
-            is reported with the plan the way the battery's wear is.
+            is reported with the plan.
         start_loss_wh: Electricity a start draws on top of the run without delivering
             heat - the compressor and the circuit coming up to temperature. It sits on
             the demand side of the energy balance in the slot the run begins, so it is
@@ -472,8 +474,6 @@ class ManagedLoadConfig:
     max_power_w: float = 0.0
     min_runtime_slots: int = 1
     urgent_wh: float = 0.0
-    must_wh: float = 0.0
-    must_slots: Optional[List[bool]] = None
     start_cost_eur: float = 0.0
     start_wear_eur: float = 0.0
     start_loss_wh: float = 0.0
@@ -520,16 +520,6 @@ class ManagedLoadConfig:
             value = max(0.0, float(self.power_w[t]))
             return min(value, self.max_power_w) if self.max_power_w > 0 else value
         return self.max_power_w
-
-    def floor_wh(self):
-        """The energy that must be placed whatever it costs, and the slots it counts in."""
-        if self.store is not None:
-            return 0.0, None
-        if self.must_wh > 0:
-            return min(self.must_wh, max(0.0, self.demand_wh)), self.must_slots
-        if self.urgent_wh > 0:
-            return min(self.urgent_wh, max(0.0, self.demand_wh)), None
-        return 0.0, None
 
     def efficiency_at(self, t):
         """The efficiency of slot *t*, 1.0 where none was given."""
@@ -608,6 +598,8 @@ class Optimizer:
         self.problem = None
         # dictionary of optimizer variables
         self.variables: Dict[str, Any] = {}
+        # When this solve's time limit runs out, re-solves included (see solve()).
+        self._solve_deadline = None
         # Slots whose charging curve is held exactly, per battery (see solve()).
         self._curve_exact_slots: Dict[int, set] = {i: set() for i in range(len(batteries))}
         # Re-solves that moved a heat pump's power to the planned temperature.
@@ -642,6 +634,7 @@ class Optimizer:
         self._setup_target_function()
         self._add_energy_balance_constraints()
         self._add_battery_constraints()
+        self._add_grid_charge_constraints()
         self._add_managed_load_constraints()
         self._add_shared_budget_constraints()
         self._add_exclusive_group_constraints()
@@ -883,16 +876,6 @@ class Optimizer:
             else:
                 self.variables['ml_on'][i] = None
 
-        # A load whose limits call for a charge: how much of it the plan falls short
-        # of. Priced in the objective rather than forbidden, so a window or an on/off
-        # run that cannot hold the charge never makes the model infeasible.
-        self.variables['ml_short'] = {}
-        for i, load in enumerate(self.managed_loads):
-            floor, _ = load.floor_wh()
-            self.variables['ml_short'][i] = (
-                self._new_var(f"ml_short_{i}", lowBound=0) if floor > 0 else None
-            )
-
         # Heated stores planned by temperature: the temperature after each slot, and
         # how far it strays below the comfort floor or above the storage ceiling.
         self.variables['tm'] = {}
@@ -970,9 +953,6 @@ class Optimizer:
                 objective -= (
                     (load.start_cost_eur + load.start_wear_eur) * pulp.lpSum(starts)
                 )
-            short = self.variables['ml_short'].get(i)
-            if short is not None:
-                objective -= self._shortfall_price(load) * short
 
         # Final state of charge value [currency unit], as the change from the start for
         # the same reason as the store's (see `_store_objective`): a constant in the
@@ -983,7 +963,7 @@ class Optimizer:
         # Battery wear [currency unit], on every Wh charged whatever its source. On the
         # charge side because that is where a cycle is decided: grid charging now has
         # to beat the round trip *and* the wear, and storing PV for a dear evening
-        # still clears it easily (0.92 x 35 ct - 4 ct is far above 8 ct export).
+        # still clears it easily (e.g. 0.92 x 35 ct - 4 ct is far above 8 ct export).
         for i, bat in enumerate(self.batteries):
             if bat.p_wear > 0:
                 objective -= bat.p_wear * pulp.lpSum(self.variables['c'][i])
@@ -1366,6 +1346,36 @@ class Optimizer:
                     >= bat.s_reserve
                 )
 
+    def _add_grid_charge_constraints(self):
+        """
+        Charge beyond the slot's PV has to come from the grid, through the inverter.
+
+        Battery and inverter set two different limits: the battery takes c_max, the
+        inverter converts at most p_max_grid_charge from AC to DC. A DC-coupled or
+        hybrid system charges from PV past the inverter, so only the grid part of the
+        charge is capped - that is ``charge - PV <= rate``, exactly. With AC-coupled PV
+        every watt passes the inverter and the bound is generous, never too tight.
+
+        A slot whose batteries cannot exceed the bound anyway gets no constraint, so
+        the model of a system with rate >= c_max stays exactly what it was.
+        """
+        rate = self.grid.p_max_grid_charge
+        if rate is None or rate <= 0:
+            return
+        chargeable = [i for i, bat in enumerate(self.batteries) if bat.charge_from_grid]
+        if not chargeable:
+            return
+        for t in self.time_steps:
+            dt_h = self.time_series.dt[t] / 3600.0
+            ceiling = max(0.0, self.time_series.ft[t]) + rate * dt_h
+            reachable = sum(self.batteries[i].c_max_at(t) for i in chargeable) * dt_h
+            if reachable <= ceiling:
+                continue
+            self.problem += (
+                pulp.lpSum(self.variables['c'][i][t] for i in chargeable) <= ceiling,
+                f"grid_charge_{t}",
+            )
+
     @staticmethod
     def _binding_lines(lines, s_from, s_to, c_max):
         """The lines that dip below ``c_max`` somewhere between s_from and s_to."""
@@ -1377,7 +1387,7 @@ class Optimizer:
                 kept.append((float(s_anchor), float(power), float(slope)))
         return kept
 
-    def _add_charge_curve_constraints(self, i, bat):
+    def _add_charge_curve_constraints(self, i, bat):  # pylint: disable=too-many-locals
         """
         Hold each slot's charge under the battery's charging curve (EOS_connect extension).
 
@@ -1446,11 +1456,11 @@ class Optimizer:
     @staticmethod
     def _curve_power_at(curve, s_wh):
         """Power the curve allows at *s_wh*: the minimum of the lines of its piece."""
-        for s_from, s_to, lines in curve.pieces:
+        for _, s_to, lines in curve.pieces:
             if s_wh <= s_to + 1e-9:
                 return min(power + slope * (s_wh - s_anchor)
                            for s_anchor, power, slope in lines)
-        s_from, s_to, lines = curve.pieces[-1]
+        lines = curve.pieces[-1][2]
         return min(power + slope * (s_wh - s_anchor) for s_anchor, power, slope in lines)
 
     def _curve_slots_beyond_envelope(self):
@@ -1470,7 +1480,6 @@ class Optimizer:
                 continue
             exact = self._curve_exact_slots.setdefault(i, set())
             s_vals = [pulp.value(var) or 0.0 for var in self.variables['s'][i]]
-            c_vals = [pulp.value(var) or 0.0 for var in self.variables['c'][i]]
             new = set()
             for t in self.time_steps:
                 if t in exact:
@@ -1502,17 +1511,10 @@ class Optimizer:
                 delivered = self._delivered(i, load)
                 self.problem += delivered <= max(0.0, load.demand_wh)
 
-                # Frost protection, a soft or hard limit: energy that must be placed
-                # whatever it costs - in its own slots where it names them. A floor
-                # the value term cannot argue with, but a priced one: on 25.10. a
-                # hard floor of a whole horizon's demand, against a 10-16 window,
-                # made every solve infeasible.
-                floor, slots = load.floor_wh()
-                short = self.variables['ml_short'].get(i)
-                if floor > 0 and short is not None:
-                    self.problem += (
-                        self._delivered(i, load, slots) + short >= floor
-                    )
+                # Frost protection and the like: energy that must be placed whatever
+                # it costs, so it is a floor the value term cannot argue with.
+                if load.urgent_wh > 0:
+                    self.problem += delivered >= min(load.urgent_wh, load.demand_wh)
 
             feasible = load.feasible or [True] * self.T
             self._add_daily_cap_constraints(load, run, feasible)
@@ -1558,9 +1560,8 @@ class Optimizer:
             # What the heat would cost to make again, on the same footing as the
             # battery's final charge. Two stores valued apart are an arbitrage the
             # solver will take: with heat at the horizon's average and charge at the
-            # cheapest price ahead, every plan moved charge into the house and ended
-            # with a warm house and an empty battery - paying the dearest hours'
-            # price for heat nobody had asked for yet.
+            # cheapest price ahead, plans moved charge into the house in the dear
+            # hours and ended with a warm house and an empty battery.
             terminal = capacity * self._terminal_price_eur_per_wh() / float(np.mean(cops))
         penalty = store.penalty_eur_per_k_h
         if penalty is None:
@@ -1572,19 +1573,27 @@ class Optimizer:
 
     def _terminal_price_eur_per_wh(self):
         """
-        What a Wh left over at the end of the horizon is worth, for any store.
+        What an electrical Wh's worth of heat left in a store at the end of the
+        horizon is worth.
 
-        The battery's own figure where there is a battery - whatever policy produced
-        it - so heat and charge can never be traded against each other at a profit
-        that exists only in the model. Without one, the cheapest positive price
-        ahead: the same reasoning the battery default uses, that the horizon ends at
-        midnight and whatever is missing then is rebought in the night's trough.
+        The cheapest positive import price ahead: the horizon ends at midnight, and
+        heat missing then is made again in the night's trough. It is the figure the
+        battery's default terminal value (``cheapest_ahead``) uses, so heat and charge
+        sit on one footing and cannot be traded against each other at a profit that
+        exists only in the model.
+
+        It deliberately does not follow the battery under the ``stored_price``
+        policy: a PV-charged battery reports a stored price near zero, and heat
+        valued at that would be worthless at the horizon's end - every store, house,
+        pool and hot water alike, would be planned down to its floor for the next day
+        to make up at the grid's price. Only without any positive price ahead does
+        the battery's figure stand in.
         """
-        values = [float(bat.p_a) for bat in self.batteries if bat.p_a is not None]
-        if values:
-            return max(0.0, max(values))
         prices = [float(p) for p in (self.time_series.p_N or []) if float(p) > 0]
-        return min(prices) if prices else 0.0
+        if prices:
+            return min(prices)
+        values = [float(bat.p_a or 0.0) for bat in self.batteries]
+        return max(values) if values else 0.0
 
     def _store_objective(self, i, load):
         """What a store planned by temperature contributes to the objective."""
@@ -1593,9 +1602,11 @@ class Optimizer:
         highs = self.variables['tm_hi'][i]
         # Credited from where the store starts, not from 0 C. The same optimum - the
         # two differ by a constant - but CBC's stopping gap is relative to the whole
-        # objective, and a house credited for every kelvin above freezing adds ~43 EUR
-        # of constant to it: 1 % of that let a live plan leave 9 kWh in the battery
-        # while buying the evening at 42-45 ct, because that cost less than the slack.
+        # objective. A building credited for every kelvin above freezing adds a large
+        # constant to it (tens of euros for a house at room temperature), and 1 % of
+        # that is more than the price of an evening's household load: enough slack for
+        # the solver to stop at a plan that leaves a full battery unused and buys the
+        # evening from the grid instead.
         term = terminal * (self.variables['tm_end'][i] - float(load.store.t_initial))
         term -= pulp.lpSum(
             penalty * self.time_series.dt[t] / 3600.0 * (lows[t] + highs[t])
@@ -1645,28 +1656,12 @@ class Optimizer:
         # What is credited at the end: the final temperature, but no more than target.
         self.problem += self.variables['tm_end'][i] <= temps[-1]
 
-    def _delivered(self, i, load, slots=None):
-        """A load's placed energy in units of its best slot, in *slots* if given."""
+    def _delivered(self, i, load):
+        """A load's placed energy in units of its best slot."""
         run = self.variables['ml'][i]
-        steps = [
-            t for t in self.time_steps
-            if slots is None or (t < len(slots) and slots[t])
-        ]
         if not load.efficiency:
-            return pulp.lpSum(run[t] for t in steps)
-        return pulp.lpSum(load.efficiency_at(t) * run[t] for t in steps)
-
-    def _shortfall_price(self, load):
-        """
-        What a Wh of a must-charge left unplaced costs the plan.
-
-        Ten times the dearest import price ahead, and never below ten times what the
-        load's energy is worth: far enough above every tariff that the charge is placed
-        whenever it fits, in the cheapest slots it may use, and finite so a charge that
-        cannot fit degrades to a short plan.
-        """
-        dearest = max([float(p) for p in (self.time_series.p_N or [])] + [0.0])
-        return max(10.0 * dearest, 10.0 * float(load.value_eur_per_wh or 0.0), 1e-3)
+            return pulp.lpSum(run)
+        return pulp.lpSum(load.efficiency_at(t) * run[t] for t in self.time_steps)
 
     def _add_shared_budget_constraints(self):
         """
@@ -1884,8 +1879,8 @@ class Optimizer:
         the model's guess brings a running slot within about 100-250 W - inside the
         pump's own minute-to-minute wander.
 
-        Rounds share a time budget, like the charging curve's. A round that does not
-        finish is discarded.
+        The rounds come out of the solve's own time limit (see `_time_left_s`). A
+        round that does not finish is discarded.
         """
         if not any(
             load.power_curve is not None and load.store is not None
@@ -1895,8 +1890,9 @@ class Optimizer:
             return
         budget = max(self.POWER_CURVE_BUDGET_MIN_S,
                      self.POWER_CURVE_BUDGET_FACTOR * first_solve_s)
-        if self.settings.time_limit:
-            budget = min(budget, float(self.settings.time_limit))
+        left = self._time_left_s()
+        if left is not None:
+            budget = min(budget, left)
         deadline = time.monotonic() + budget
         own_limit = solver.timeLimit
         curved = [
@@ -1995,7 +1991,19 @@ class Optimizer:
     POWER_CURVE_BUDGET_FACTOR = 2.0
     POWER_CURVE_BUDGET_MIN_S = 5.0
 
-    def _refine_charge_curve(self, solver, first_solve_s):
+    def _time_left_s(self):
+        """
+        Seconds left of this solve's time limit, re-solves included; None without one.
+
+        The limit is the optimization's whole budget, already shared out by the
+        backend (`LocalEVOptBackend._solve_budget`), so the first solve and every
+        round of re-solves after it come out of the same seconds.
+        """
+        if self._solve_deadline is None:
+            return None
+        return max(0.0, self._solve_deadline - time.monotonic())
+
+    def _refine_charge_curve(self, solver, first_solve_s):  # pylint: disable=too-many-locals
         """
         Re-solve with the exact curve wherever the envelope is not exact (see below).
 
@@ -2012,21 +2020,27 @@ class Optimizer:
         than a second full branch and bound. Their energy stays free within the held
         blocks, and so does everything the battery and the grid do.
 
-        The rounds share a time budget. A round counts only if the solver finished it;
-        one that runs out of time is discarded, even with a plan in hand, and the plan
-        of the round before stands, while the log names the slots in which it may
-        count on more than the curve allows. Keeping the best plan found by then
-        looked safe - it obeys the curve too - and was not: CBC reports a time-out
-        with an incumbent as "Optimal" (sol_status IntegerFeasible), and on a live
-        HA host that incumbent held a full battery through an evening at 42-45 ct and
-        bought the house's power instead, where the envelope plan emptied it. A few
-        hundred watts too much near full is a small error; a battery left unused is
-        not.
+        The rounds share a time budget: ``CURVE_REFINE_BUDGET_FACTOR`` times the first
+        solve, at least ``CURVE_REFINE_BUDGET_MIN_S`` - and never more than is left of
+        the solver's own time limit (see `_time_left_s`), which is the optimization's
+        whole solve budget: first solve and rounds together stay inside it, as the
+        runs of the per-slot iteration do.
+
+        A round counts only if the solver finished it; one that runs out of time is
+        discarded, even with a plan in hand, and the plan of the round before stands,
+        while the log names the slots in which it may count on more than the curve
+        allows. Keeping the best plan found by then looked safe - it obeys the curve
+        too - and was not: CBC reports a time-out with an incumbent as "Optimal"
+        (sol_status IntegerFeasible), and such an incumbent can be far from the
+        optimum - a full battery held through a dear evening while the house buys
+        from the grid, where the envelope plan emptied it. A few hundred watts too
+        much near full is a small error; a battery left unused is not.
+
+        Each round solves to ``CURVE_REFINE_GAP_REL`` / ``CURVE_REFINE_GAP_ABS``
+        rather than the main solve's 1 %: a round is a new branch and bound whose
+        plan is kept as found, so a loose gap compounds from round to round.
         """
-        budget = max(self.CURVE_REFINE_BUDGET_MIN_S,
-                     self.CURVE_REFINE_BUDGET_FACTOR * first_solve_s)
-        if self.settings.time_limit:
-            budget = min(budget, float(self.settings.time_limit))
+        budget = self._curve_refine_budget(first_solve_s)
         deadline = time.monotonic() + budget
         own_limit = solver.timeLimit
         own_gaps = {key: solver.optionsDict.get(key) for key in ('gapRel', 'gapAbs')}
@@ -2077,6 +2091,13 @@ class Optimizer:
                 else:
                     solver.optionsDict[key] = value
 
+    def _curve_refine_budget(self, first_solve_s):
+        """Seconds the charging-curve rounds may take together; see _refine_charge_curve."""
+        budget = max(self.CURVE_REFINE_BUDGET_MIN_S,
+                     self.CURVE_REFINE_BUDGET_FACTOR * first_solve_s)
+        left = self._time_left_s()
+        return budget if left is None else min(budget, left)
+
     def _managed_load_switches(self):
         """The managed loads' on/off and start binaries of the current model."""
         for key in ('ml_on', 'ml_start'):
@@ -2087,7 +2108,7 @@ class Optimizer:
     def _warn_curve_not_refined(beyond, budget):
         slots = sorted(t for found in beyond.values() for t in found)
         logger.warning(
-            "[OPT-LocalEVopt] Charging curve: no exact plan within %.0f s - keeping "
+            "[OPT-LocalEVopt] Charging curve: no exact plan within %.1f s - keeping "
             "the envelope plan, which may count on charging faster than the curve "
             "allows in %d slot(s) near full (first: %s)",
             budget, len(slots), slots[:5],
@@ -2103,15 +2124,26 @@ class Optimizer:
     CURVE_REFINE_BUDGET_FACTOR = 4.0
     CURVE_REFINE_BUDGET_MIN_S = 5.0
     # Stopping gap of those rounds. Each round is a new branch and bound whose plan is
-    # kept as found, so the main solve's 1 % compounds from round to round: on a live
-    # day four rounds lost 3 ct each and the plan ended up holding a full battery
-    # through a 42-45 ct evening, where the envelope plan - which already obeyed the
-    # curve - emptied it. With the managed loads held, a round is about as quick as a
-    # plan without them, so it can afford to be close to exact.
+    # kept as found, so the main solve's 1 % would compound from round to round, and
+    # a few rounds could end at a plan noticeably dearer than the envelope plan that
+    # already obeyed the curve. With the managed loads held, a round is about as
+    # quick as a plan without them, so it can afford to be close to exact.
     CURVE_REFINE_GAP_REL = 0.0005
     CURVE_REFINE_GAP_ABS = 0.005
 
-    def solve(self) -> Dict:
+    def _time_left_s(self):
+        """
+        Seconds left of this solve's time limit, re-solves included; None without one.
+
+        The limit is the optimization's whole budget, already shared out by the
+        backend (`LocalEVOptBackend._solve_budget`), so the first solve and every
+        round of re-solves after it come out of the same seconds.
+        """
+        if self._solve_deadline is None:
+            return None
+        return max(0.0, self._solve_deadline - time.monotonic())
+
+    def solve(self) -> Dict:  # pylint: disable=too-many-locals
         """
         Creates the MILP model if none exists and solves the optimization problem.
         Returns a dictionary with the optimization results.
@@ -2130,6 +2162,10 @@ class Optimizer:
         with TemporaryDirectory() as tmpdir:
             solver.tmpDir = tmpdir
             started = time.monotonic()
+            self._solve_deadline = (
+                started + float(self.settings.time_limit)
+                if self.settings.time_limit else None
+            )
             self.problem.solve(solver)
             first_solve_s = time.monotonic() - started
             # Powers first: they move the heat pumps, and the charging curve's rounds
@@ -2165,6 +2201,13 @@ class Optimizer:
         if status == 'Optimal':
             result = {
                 'status': status,
+                # PuLP reports a CBC stop on the time limit as 'Optimal' as long as a
+                # plan was found; only the solution status tells the two apart. Without
+                # it, a solver hitting its limit on every run looks healthy in the log.
+                'time_limit_reached': (
+                    getattr(self.problem, 'sol_status', None)
+                    == pulp.LpSolutionIntegerFeasible
+                ),
                 'objective_value': self.get_clean_objective_value(),
                 'limit_violations': {
                     'grid_import_limit_exceeded': grid_imp_limit_violated,
@@ -2250,10 +2293,11 @@ class Optimizer:
         is exactly what changes it -- so the residual lands straight on the
         measured ct/kWh.
 
-        Note the solved objective uses the level ``s[T-1] * p_a`` rather than a
-        delta.  That is equivalent for optimisation, since s_initial is a
-        constant and the two differ only by a constant, but the delta is the
-        right form for reporting what the plan actually cost.
+        The solved objective measures the battery the same way, as
+        ``(s[T-1] - s_initial) * p_a``: for the optimum it makes no difference
+        against the level ``s[T-1] * p_a``, since the two differ only by a
+        constant, but CBC's relative stopping gap is a fraction of the whole
+        objective, and a constant there is pure slack.
         """
         clean_objective = 0
         for t in self.time_steps:
@@ -2279,8 +2323,9 @@ class Optimizer:
                 clean_objective -= bat.p_wear * sum(
                     pulp.value(var) or 0.0 for var in self.variables['c'][i]
                 )
-        # A start's wear is real too; its loss is already in the grid and battery
-        # terms above. The tie-breaking start cost is neither and stays out.
+        # A start's wear is a real cost of the plan, not a strategy nudge, so it is
+        # reported; its loss is already in the grid and battery terms above. The
+        # tie-breaking start cost is neither and stays out.
         for i, load in enumerate(self.managed_loads):
             starts = self.variables['ml_start'].get(i)
             if starts is not None and load.start_wear_eur > 0:

@@ -83,12 +83,18 @@ def _offerable(demand):
 # skipped cycle, short enough that a wedged poll thread stops inflating the forecast
 # instead of holding a stale demand there for a day.
 _INTERNAL_TTL_CYCLES = 3
-# Below this a slot's planned energy is solver residue, not a plan (see _gate_on).
+_INTERNAL_TTL_MIN_MINUTES = 15
+# Below this a slot's planned energy is residue, not a plan (see _gate_on).
 RUN_THRESHOLD_MIN_WH = 1.0
+# The share of its rating, over the time left in the running slot, that a solver's
+# slot has to carry to count as a planned run (see _run_threshold_wh).
+RUN_THRESHOLD_SHARE = 0.05
+# The same for an appliance whose draw follows a power curve: the plan only switches it,
+# so a planned slot carries the curve's power for the whole remainder of it.
+CURVE_RUN_THRESHOLD_SHARE = 0.5
 # The last seconds of a slot in which a running load is judged by the slot after it
 # (see _carries_into_next_slot). Wider than the 60 s the run threshold never goes below.
 SLOT_END_CARRY_SECONDS = 90
-_INTERNAL_TTL_MIN_MINUTES = 15
 
 
 # One load is one object: the config, the model, the gate, the plan, the demand and the
@@ -557,11 +563,20 @@ class ManagedLoad:
         return plan_contingent(demand, ctx, options, budget_wh=budget_wh)
 
     def _gate_on(self, demand, ctx, plan, scheduled=False):
-        """Turn a placement into a release decision."""
+        """
+        Turn a placement into a release decision.
+
+        A solver's plan has to carry a real run in the running slot (see
+        `_run_threshold_wh`); the module's own planner places whole energies, so for
+        its plan only sub-Wh residue is ignored - a small remainder it placed in the
+        running slot is meant to run, and refusing it would plan it again every cycle.
+        """
         active = self._active(demand, scheduled)
+        threshold = (
+            self._run_threshold_wh(demand, ctx) if scheduled else RUN_THRESHOLD_MIN_WH
+        )
         planned_now = (
-            0 <= ctx.current_slot < len(plan)
-            and plan[ctx.current_slot] >= self._run_threshold_wh(demand, ctx)
+            0 <= ctx.current_slot < len(plan) and plan[ctx.current_slot] >= threshold
         ) or (
             self.gate.released and self._carries_into_next_slot(demand, ctx, plan)
         )
@@ -618,15 +633,16 @@ class ManagedLoad:
     @staticmethod
     def _run_threshold_wh(demand, ctx):
         """
-        The least energy in the running slot that counts as "planned to run".
+        The least energy in the running slot of a solver's plan that counts as
+        "planned to run".
 
         A solver hands back floats, and the slot that is running is only the part of
         it still ahead. Anything above zero used to release the appliance: a residue
-        of 1e-6 Wh from the solver's integrality tolerance did, and so did the few
-        Wh of a minimum run squeezed into the last seconds of a slot. Once released,
-        the next plan saw the appliance running and found continuing cheaper than a
-        fresh start, so the residue held the gate open indefinitely - on a live heat
-        pump, a whole night of heating the plan itself had put at 0 W.
+        of 1e-6 Wh from the solver's integrality tolerance did, and so did the few Wh
+        of a run squeezed into the last seconds of a slot. Once released, the next
+        plan saw the appliance running and found continuing cheaper than a fresh
+        start, so the residue could hold the gate open for hours of running that the
+        plan itself put at 0 W.
 
         Half of what the appliance draws in the time left of the slot where its draw
         follows a power curve - the plan switches it, so a planned slot carries the
@@ -635,17 +651,17 @@ class ManagedLoad:
         not. Never below 1 Wh.
         """
         hours_left = ctx.hours_per_slot()
-        anchor = getattr(ctx, "anchor", None)
-        if anchor is not None and ctx.now is not None:
-            slot_end = anchor + timedelta(
+        if ctx.anchor is not None and ctx.now is not None:
+            slot_end = ctx.anchor + timedelta(
                 seconds=(ctx.current_slot + 1) * ctx.time_frame_base
             )
-            hours_left = max(60.0, (slot_end - ctx.now).total_seconds()) / 3600.0
-            hours_left = min(hours_left, ctx.hours_per_slot())
+            seconds_left = max(60.0, (slot_end - ctx.now).total_seconds())
+            hours_left = min(seconds_left / 3600.0, hours_left)
         if getattr(demand, "power_w", None):
-            floor_w, share = float(demand.power_at(ctx.current_slot)), 0.5
+            floor_w = float(demand.power_at(ctx.current_slot))
+            share = CURVE_RUN_THRESHOLD_SHARE
         else:
-            floor_w, share = float(demand.max_power_w or 0.0), 0.05
+            floor_w, share = float(demand.max_power_w or 0.0), RUN_THRESHOLD_SHARE
         return max(RUN_THRESHOLD_MIN_WH, share * floor_w * hours_left)
 
     def _mask_current_slot(self, demand, ctx, scheduled=False):

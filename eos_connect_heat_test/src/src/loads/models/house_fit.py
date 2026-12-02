@@ -126,14 +126,18 @@ def grid(samples, cop=None):
         air = _number(sample.get("ambient_c"))
         if medium is None or air is None:
             continue
-        rows.append((
-            _seconds(sample["timestamp"]), medium, air,
-            _number(sample.get("heat_counter_kwh")),
-            _number(sample.get("pv_counter_kwh")),
-            _number(sample.get("solar_w")) or 0.0,
-            _number(sample.get("power_w")) or 0.0,
-            _number(sample.get("cop_air_c")),
-        ))
+        rows.append(
+            (
+                _seconds(sample["timestamp"]),
+                medium,
+                air,
+                _number(sample.get("heat_counter_kwh")),
+                _number(sample.get("pv_counter_kwh")),
+                _number(sample.get("solar_w")) or 0.0,
+                _number(sample.get("power_w")) or 0.0,
+                _number(sample.get("cop_air_c")),
+            )
+        )
     if len(rows) < 2:
         return None
     rows.sort(key=lambda row: row[0])
@@ -226,7 +230,9 @@ def forecast_errors(params, data, starts):
         alive &= inside & np.isfinite(drive)
         state = np.where(alive, state + hours * drive / capacity, state)
         measured = temperature[index + 1]
-        errors[:, step] = np.where(alive & np.isfinite(measured), state - measured, np.nan)
+        errors[:, step] = np.where(
+            alive & np.isfinite(measured), state - measured, np.nan
+        )
     return errors
 
 
@@ -238,7 +244,7 @@ def _score(errors):
     last = errors[:, -1]
     last = last[np.isfinite(last)]
     return (
-        float(np.sqrt(np.mean(known ** 2))),
+        float(np.sqrt(np.mean(known**2))),
         float(np.mean(last)) if last.size else None,
         int(known.size),
     )
@@ -250,31 +256,44 @@ class _Space:
     def __init__(self, prior):
         self.prior = prior
         c0, h0 = prior["capacity_wh_per_k"], prior["loss_w_per_k"]
-        self.low = np.array([
-            math.log(c0 * CAPACITY_FACTOR_BOUNDS[0]),
-            math.log(h0 * LOSS_FACTOR_BOUNDS[0]),
-            SOLAR_GAIN_BOUNDS[0], INTERNAL_GAIN_BOUNDS_W[0],
-        ])
-        self.high = np.array([
-            math.log(c0 * CAPACITY_FACTOR_BOUNDS[1]),
-            math.log(h0 * LOSS_FACTOR_BOUNDS[1]),
-            SOLAR_GAIN_BOUNDS[1], INTERNAL_GAIN_BOUNDS_W[1],
-        ])
+        self.low = np.array(
+            [
+                math.log(c0 * CAPACITY_FACTOR_BOUNDS[0]),
+                math.log(h0 * LOSS_FACTOR_BOUNDS[0]),
+                SOLAR_GAIN_BOUNDS[0],
+                INTERNAL_GAIN_BOUNDS_W[0],
+            ]
+        )
+        self.high = np.array(
+            [
+                math.log(c0 * CAPACITY_FACTOR_BOUNDS[1]),
+                math.log(h0 * LOSS_FACTOR_BOUNDS[1]),
+                SOLAR_GAIN_BOUNDS[1],
+                INTERNAL_GAIN_BOUNDS_W[1],
+            ]
+        )
         self.centre = self.clip(self.encode(prior))
-        self.spread = np.array([
-            CAPACITY_SPREAD_LN, LOSS_SPREAD_LN, SOLAR_GAIN_SPREAD, INTERNAL_GAIN_SPREAD_W,
-        ])
+        self.spread = np.array(
+            [
+                CAPACITY_SPREAD_LN,
+                LOSS_SPREAD_LN,
+                SOLAR_GAIN_SPREAD,
+                INTERNAL_GAIN_SPREAD_W,
+            ]
+        )
         # Finite-difference steps, a small share of each spread.
         self.step = self.spread * 1e-3
 
     @staticmethod
     def encode(values):
-        return np.array([
-            math.log(values["capacity_wh_per_k"]),
-            math.log(values["loss_w_per_k"]),
-            float(values.get("solar_gain", 0.0) or 0.0),
-            float(values.get("internal_gain_w", 0.0) or 0.0),
-        ])
+        return np.array(
+            [
+                math.log(values["capacity_wh_per_k"]),
+                math.log(values["loss_w_per_k"]),
+                float(values.get("solar_gain", 0.0) or 0.0),
+                float(values.get("internal_gain_w", 0.0) or 0.0),
+            ]
+        )
 
     @staticmethod
     def decode(x):
@@ -387,17 +406,24 @@ def fit_house(samples, prior, current=None, cop=None):
     in_use = space.decode(space.clip(space.encode(current)))
     rms_new, bias_new, _ = _score(forecast_errors(space.decode(trained), data, holdout))
     rms_old, bias_old, _ = _score(forecast_errors(in_use, data, holdout))
-    result.update({
-        "holdout_rms_k": None if rms_new is None else round(rms_new, 3),
-        "holdout_bias_12h_k": None if bias_new is None else round(bias_new, 3),
-        "holdout_rms_in_use_k": None if rms_old is None else round(rms_old, 3),
-        "holdout_bias_12h_in_use_k": None if bias_old is None else round(bias_old, 3),
-    })
+    result.update(
+        {
+            "holdout_rms_k": None if rms_new is None else round(rms_new, 3),
+            "holdout_bias_12h_k": None if bias_new is None else round(bias_new, 3),
+            "holdout_rms_in_use_k": None if rms_old is None else round(rms_old, 3),
+            "holdout_bias_12h_in_use_k": (
+                None if bias_old is None else round(bias_old, 3)
+            ),
+        }
+    )
     if rms_new is None or rms_old is None:
         return {**result, "reason": "the held-back days have no usable forecasts"}
     if rms_new >= ACCEPT_RATIO * rms_old:
-        return {**_named(in_use), **result,
-                "reason": "did not forecast the last two days better than the values in use"}
+        return {
+            **_named(in_use),
+            **result,
+            "reason": "did not forecast the last two days better than the values in use",
+        }
 
     # Good enough: settle it on the whole history, the held-back days included.
     final = _fit(space, data, _starts(temperature, 0, count - 1), trained)
@@ -406,12 +432,14 @@ def fit_house(samples, prior, current=None, cop=None):
     rms_all, bias_all, _ = _score(
         forecast_errors(space.decode(final), data, _starts(temperature, 0, count - 1))
     )
-    result.update({
-        "accepted": True,
-        "reason": "forecast the last two days better than the values in use",
-        "rms_k": None if rms_all is None else round(rms_all, 3),
-        "bias_12h_k": None if bias_all is None else round(bias_all, 3),
-    })
+    result.update(
+        {
+            "accepted": True,
+            "reason": "forecast the last two days better than the values in use",
+            "rms_k": None if rms_all is None else round(rms_all, 3),
+            "bias_12h_k": None if bias_all is None else round(bias_all, 3),
+        }
+    )
     return {**_named(space.decode(final)), **result}
 
 

@@ -12,25 +12,27 @@ evcc-io/optimizer (MIT License, Copyright (c) 2025 andig).
 
 import json
 import logging
+import math
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 try:
-    from timeseries_grid import local_midnight, reanchor, slots_between
+    from timeseries_grid import local_midnight, parse_anchor, reanchor, slots_between
 except ImportError:  # imported as src.interfaces (tests)
-    from ...timeseries_grid import local_midnight, reanchor, slots_between
+    from ...timeseries_grid import local_midnight, parse_anchor, reanchor, slots_between
 from .optimization_backend_evopt import (
     DEFAULT_TERMINAL_SOC_VALUE,
     EVOptBackend,
     one_clock_per_run,
 )
-from ..charging_curve import (
+from ..charging_curve import (  # pylint: disable=relative-beyond-top-level
     ChargingCurveError,
     concave_pieces,
     envelope_exact_up_to,
     envelope_segments,
     limited_pieces,
+    merge_shortfall,
 )
 from .local_evopt.optimizer import (
     BatteryConfig,
@@ -69,6 +71,29 @@ DISCHARGING_STRATEGIES = {
 #: the SOC the previous run planned. Measured on 192-slot requests: settled after
 #: 3 to 7 runs, each a fraction of the first run's time.
 CHARGE_CURVE_MAX_RUNS = 8
+
+#: Share of the optimization interval one optimization may spend in the solver, every
+#: run together. CBC finds its plan early and then spends the rest proving it is
+#: optimal: on a 192-slot request with a managed load (#366) the plan after 1-2 s
+#: matched the one after 120 s. A plan arriving after the next slot change is worth
+#: less than a slightly less proven one on time - and above two thirds of the interval
+#: the quarter-aligned scheduler starts skipping runs, which doubles the gap between
+#: schedules.
+SOLVE_BUDGET_SHARE_OF_INTERVAL = 0.25
+
+#: Share of the budget the first run may take when the charging curve is planned, so
+#: a first run that runs into its limit still leaves time to apply the curve.
+FIRST_RUN_BUDGET_SHARE = 0.5
+
+#: A further charging-curve run is not started with less time than this left.
+MIN_RUN_SECONDS = 2.0
+
+#: Floor for the cost baseline, which runs after the plan is settled. It has no managed
+#: loads and solves in well under a second; the floor only keeps a spent budget from
+#: turning it into a zero time limit.
+BASELINE_MIN_SECONDS = 5.0
+
+
 class LocalEVOptBackend(EVOptBackend):
     """
     In-process MILP optimizer backend.
@@ -94,11 +119,14 @@ class LocalEVOptBackend(EVOptBackend):
                                   one of TERMINAL_SOC_VALUES.
         max_grid_import_w:        Hard grid import power ceiling in Watts (None = unlimited).
         max_grid_export_w:        Hard grid export power ceiling in Watts (None = unlimited).
+        max_grid_charge_w:        Power in Watts the batteries can draw from the grid -
+                                  inverter.max_grid_charge_rate (None or 0 = no limit
+                                  beyond the battery's own).
         battery_wear_ct_kwh:      Wear cost per kWh charged into the battery, in ct
                                   (0 = off). See BatteryConfig.p_wear.
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-locals
         self,
         time_frame_base,
         time_zone,
@@ -110,6 +138,7 @@ class LocalEVOptBackend(EVOptBackend):
         terminal_soc_value=DEFAULT_TERMINAL_SOC_VALUE,
         max_grid_import_w=None,
         max_grid_export_w=None,
+        max_grid_charge_w=None,
         plan_stability_weight=plan_stability.DEFAULT_WEIGHT,
         plan_stability_scope=plan_stability.SCOPE_MANAGED_LOADS,
         exact_charging_curve=False,
@@ -135,6 +164,9 @@ class LocalEVOptBackend(EVOptBackend):
         self.emergency_reserve_pct = max(0, min(80, int(emergency_reserve_pct or 0)))
         self.max_grid_import_w = max_grid_import_w
         self.max_grid_export_w = max_grid_export_w
+        self.max_grid_charge_w = (
+            max_grid_charge_w if (max_grid_charge_w or 0) > 0 else None
+        )
         # Plan stability: hot-reloadable like the strategies above. The memory lives
         # here because this object outlives every run, the optimizer does not.
         self.plan_stability_weight = plan_stability_weight
@@ -166,6 +198,30 @@ class LocalEVOptBackend(EVOptBackend):
 
     # Plans the battery's charging curve slot by slot; see optimize().
     plans_charging_curve = True
+
+    # The app's optimization interval in seconds, set by the caller once the scheduler
+    # exists; None or 0 is "unknown". Caps the solve budget - see _solve_budget.
+    scheduler_interval = None
+
+    def _solve_budget(self, timeout):
+        """
+        Seconds one optimization may spend in the solver, all runs together; None is
+        no limit.
+
+        The configured limit - ``local_evopt_time_limit``, else 80 % of the request
+        timeout - capped at a share of the optimization interval. The cap matters
+        because the limit used to apply to every run of the charging-curve loop on its
+        own: with a 500 s timeout three runs took 20 minutes, longer than the interval
+        they were meant to fit into, and managed loads then read as unscheduled.
+        """
+        limit = getattr(self, "time_limit", None)
+        if limit is None and timeout is not None:
+            limit = timeout * 0.8
+        interval = int(getattr(self, "scheduler_interval", None) or 0)
+        if interval > 0:
+            cap = interval * SOLVE_BUDGET_SHARE_OF_INTERVAL
+            limit = cap if limit is None else min(limit, cap)
+        return limit
 
     # A curve with more upward bends than this is merged down to it (see
     # charging_curve.limited_pieces): each piece is a binary per slot that reaches the
@@ -227,20 +283,31 @@ class LocalEVOptBackend(EVOptBackend):
         try:
             start_time = time.time()
 
+            budget_s = self._solve_budget(timeout)
             loads = self._managed_load_configs(managed_loads)
+            # Worked out here rather than per run: the charging curve may solve
+            # several times, and every run has to be held against the same previous
+            # plan, lined up from the same instant.
             plan_start = self._plan_start()
             optimizer, evopt_response = self._solve_with_charge_curve(
-                evopt_request, eos_request, timeout, loads,
-                managed_load_budget_w, charge_power_limit, plan_start=plan_start,
+                evopt_request, eos_request, budget_s, loads,
+                managed_load_budget_w, charge_power_limit, plan_start,
             )
 
             elapsed = time.time() - start_time
             minutes, seconds = divmod(elapsed, 60)
+            status_text = (
+                "best plan found within the time limit"
+                if evopt_response.get("time_limit_reached")
+                else evopt_response.get("status", "unknown")
+            )
             logger.info(
-                "[OPT-LocalEVopt] Solved in %d min %.2f sec — status: %s (cbc: %s)",
+                "[OPT-LocalEVopt] Solved in %d min %.2f sec (budget %s) — status: %s "
+                "(cbc: %s)",
                 int(minutes),
                 seconds,
-                evopt_response.get("status", "unknown"),
+                f"{budget_s:.0f} s" if budget_s is not None else "none",
+                status_text,
                 self.cbc_path or "unresolved",
             )
             rounds = getattr(optimizer, "power_curve_rounds", 0) if optimizer else 0
@@ -277,12 +344,12 @@ class LocalEVOptBackend(EVOptBackend):
                 evopt_response, evopt_request, eos_request
             )
             eos_response["managed_loads"] = self._managed_load_schedules(evopt_response)
-            # The midnight the schedules count from. Within a few minutes of the day
-            # turning it can differ from the managed-load module's own, and only the
-            # run knows which one it used - see `_on_run_anchor`.
+            # The midnight the schedules count from: just after midnight it can differ
+            # from the managed-load module's own - see `_on_run_anchor`.
             eos_response["managed_loads_anchor"] = self._run_anchor().isoformat()
             eos_response["managed_loads_cost"] = self._managed_load_cost(
-                optimizer, evopt_request, evopt_response, timeout
+                optimizer, evopt_request, evopt_response,
+                None if budget_s is None else budget_s - (time.time() - start_time),
             )
             return eos_response, avg_runtime
 
@@ -314,7 +381,28 @@ class LocalEVOptBackend(EVOptBackend):
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _solve_with_charge_curve(self, evopt_request, eos_request, timeout, loads,
+    def _plan_start(self):
+        """Wall-clock start of solver slot 0: the current slot, as the request does."""
+        params = self._calculate_time_parameters()
+        anchor = local_midnight(self.time_zone, self._now())
+        return anchor + timedelta(seconds=params["current_slot"] * self.time_frame_base)
+
+    def _attach_previous_plan(self, optimizer, plan_start):
+        """Hand the optimizer the last plan, lined up with this one - see plan_stability."""
+        scope = self.plan_stability_scope
+        if scope not in plan_stability.SCOPES:
+            scope = plan_stability.SCOPE_MANAGED_LOADS
+        optimizer.plan_stability_scope = scope
+        optimizer.plan_stability_weight = (
+            0.0 if scope == plan_stability.SCOPE_OFF
+            else max(0.0, float(self.plan_stability_weight or 0.0))
+        )
+        if optimizer.plan_stability_weight > 0:
+            optimizer.previous_plan = self.plan_memory.previous(plan_start, optimizer.T)
+
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    # pylint: disable=too-many-return-statements
+    def _solve_with_charge_curve(self, evopt_request, eos_request, budget_s, loads,
                                  managed_load_budget_w, charge_power_limit,
                                  plan_start=None):
         """
@@ -323,26 +411,43 @@ class LocalEVOptBackend(EVOptBackend):
         Returns ``(optimizer, evopt_response)`` of the run whose plan is used. A
         later run that does not solve hands back the previous one, so planning the
         curve can never turn a usable plan into none.
+
+        *plan_start* is the instant this plan's slot 0 begins, which lines every run
+        up with the previous plan - see `plan_stability`. None leaves this solve out
+        of that chain entirely.
+
+        *budget_s* is the solver time for every run together (None: no limit). The
+        first run of the curve gets half of it, each further run what is left, and no
+        further run starts once less than ``MIN_RUN_SECONDS`` remain - the plan of the
+        last run is then the one used, as when a run fails.
         """
-        def build_and_solve(c_max_series):
+        started = time.monotonic()
+
+        def remaining():
+            if budget_s is None:
+                return None
+            return budget_s - (time.monotonic() - started)
+
+        def build_and_solve(c_max_series, time_limit_s):
             optimizer = self._build_optimizer(
-                evopt_request, timeout, loads,
+                evopt_request, time_limit_s, loads,
                 managed_load_budget_w=managed_load_budget_w,
                 c_max_series=c_max_series,
             )
+            # Every run of the curve, not just the first: a run that is not held
+            # against the previous plan is free to flip, and it is one of these runs
+            # whose plan goes out.
             if plan_start is not None:
-                # Every run sees the plan the last optimization settled on, so plan
-                # stability weighs the same in each of them (PR #368).
                 self._attach_previous_plan(optimizer, plan_start)
             return optimizer, optimizer.solve()
 
         if charge_power_limit is None:
-            return build_and_solve(None)
+            return build_and_solve(None, budget_s)
 
         points = getattr(charge_power_limit, "points", None)
         if getattr(self, "exact_charging_curve", False) and points:
             exact = self._solve_with_exact_curve(
-                evopt_request, timeout, loads, managed_load_budget_w, points,
+                evopt_request, budget_s, loads, managed_load_budget_w, points,
                 plan_start=plan_start,
             )
             if exact is not None:
@@ -353,15 +458,30 @@ class LocalEVOptBackend(EVOptBackend):
         initial_soc = float(pv_akku.get("initial_soc_percentage", 0) or 0)
         n_slots = len(evopt_request.get("time_series", {}).get("dt") or [])
         if capacity_wh <= 0 or n_slots == 0:
-            return build_and_solve(None)
+            return build_and_solve(None, budget_s)
 
         # Run 1: the curve's limit at the current SOC for the first slot - the same
-        # value the control loop applies right now - and below the curve's knee after.
-        caps = [charge_power_limit(initial_soc)] + [charge_power_limit(0.0)] * (n_slots - 1)
-        result = build_and_solve(caps)
+        # value the control loop applies right now - and the curve's maximum after.
+        # Not its value at 0 %: the limits only ever come down from here, and a curve
+        # that rises from the bottom (a cold-protected pack, points that start low)
+        # would otherwise cap the whole plan at its lowest value.
+        top = self._curve_maximum(charge_power_limit)
+        caps = [charge_power_limit(initial_soc)] + [top] * (n_slots - 1)
+        result = build_and_solve(
+            caps, None if budget_s is None else budget_s * FIRST_RUN_BUDGET_SHARE
+        )
         for run in range(2, CHARGE_CURVE_MAX_RUNS + 1):
             if not self._is_solved(result[1]):
                 break
+            left = remaining()
+            if left is not None and left < MIN_RUN_SECONDS:
+                logger.info(
+                    "[OPT-LocalEVopt] Charging curve: solve budget of %.0f s spent "
+                    "after run %d; using its plan",
+                    budget_s,
+                    run - 1,
+                )
+                return result
             # A limit only ever comes down. Replaced outright, the limits do not
             # settle: the plan has many equally cheap ways to place its charging, the
             # solver picks a different one each run, the SOC moves and so do the
@@ -386,7 +506,7 @@ class LocalEVOptBackend(EVOptBackend):
                 max(abs(caps[i] - next_caps[i]) for i in changed),
             )
             caps = next_caps
-            candidate = build_and_solve(caps)
+            candidate = build_and_solve(caps, left)
             if not self._is_solved(candidate[1]):
                 logger.warning(
                     "[OPT-LocalEVopt] Charging curve: run %d did not solve (%s); "
@@ -399,7 +519,8 @@ class LocalEVOptBackend(EVOptBackend):
             result = candidate
         return result
 
-    def _solve_with_exact_curve(self, evopt_request, timeout, loads,
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def _solve_with_exact_curve(self, evopt_request, budget_s, loads,
                                 managed_load_budget_w, points, plan_start=None):
         """
         Plan the curve inside the model: one solve, with re-solves only near full.
@@ -411,6 +532,11 @@ class LocalEVOptBackend(EVOptBackend):
         plan full power all the way through it. A curve that bends upward somewhere is
         cut into concave pieces with a binary per piece, only in the slots that reach
         the top; see Optimizer._add_charge_curve_constraints and solve().
+
+        *budget_s* is the solver time for the first solve and every re-solve together
+        (None: no limit), the same budget the per-slot iteration shares between its
+        runs - see _solve_budget and Optimizer._refine_charge_curve. *plan_start*
+        holds the plan against the previous one, as in every run of the iteration.
 
         Returns ``(optimizer, evopt_response)``, or None when the points give no usable
         curve - the caller then iterates per-slot limits as usual.
@@ -429,7 +555,7 @@ class LocalEVOptBackend(EVOptBackend):
                 self._curve_note(points),
             )
         optimizer = self._build_optimizer(
-            evopt_request, timeout, loads,
+            evopt_request, budget_s, loads,
             managed_load_budget_w=managed_load_budget_w, charge_curve=curve,
         )
         if plan_start is not None:
@@ -445,10 +571,13 @@ class LocalEVOptBackend(EVOptBackend):
         if stretches <= 1:
             return " (concave: linear in every slot)"
         if stretches > self.MAX_CHARGE_CURVE_PIECES:
+            worst_w, at_soc = merge_shortfall(
+                points, limited_pieces(points, self.MAX_CHARGE_CURVE_PIECES)
+            )
             return (
                 f" (merged from {stretches} to {self.MAX_CHARGE_CURVE_PIECES} stretches"
-                f" to keep the solve fast - planned slightly under the curve where"
-                f" merged, never above it)"
+                f" to keep the solve fast - planned up to {worst_w:.0f} W under the"
+                f" curve where merged, worst at {at_soc:.1f} %, never above it)"
             )
         return f" ({stretches} stretches)"
 
@@ -477,6 +606,19 @@ class LocalEVOptBackend(EVOptBackend):
         )
 
     @staticmethod
+    def _curve_maximum(charge_power_limit):
+        """
+        The highest limit the curve gives anywhere from 0 to 100 % SOC.
+
+        Sampled at every whole percent and at the curve's own points when it carries
+        them (``.points``) - a curve from points is linear in between, so its maximum
+        sits on one of them. For the built-in formula this is its value at 0 %.
+        """
+        socs = {float(soc) for soc in range(101)}
+        socs.update(float(soc) for soc, _ in getattr(charge_power_limit, "points", None) or [])
+        return max(charge_power_limit(soc) for soc in socs if 0.0 <= soc <= 100.0)
+
+    @staticmethod
     def _is_solved(evopt_response):
         status = evopt_response.get("status", "")
         status_lower = status.lower() if isinstance(status, str) else ""
@@ -496,24 +638,6 @@ class LocalEVOptBackend(EVOptBackend):
         starts = [initial_soc] + [s / capacity_wh * 100.0 for s in planned[: n_slots - 1]]
         starts += [starts[-1]] * (n_slots - len(starts))
         return [charge_power_limit(soc) for soc in starts]
-    def _plan_start(self):
-        """Wall-clock start of solver slot 0: the current slot, as the request does."""
-        params = self._calculate_time_parameters()
-        anchor = local_midnight(self.time_zone, self._now())
-        return anchor + timedelta(seconds=params["current_slot"] * self.time_frame_base)
-
-    def _attach_previous_plan(self, optimizer, plan_start):
-        """Hand the optimizer the last plan, lined up with this one - see plan_stability."""
-        scope = self.plan_stability_scope
-        if scope not in plan_stability.SCOPES:
-            scope = plan_stability.SCOPE_MANAGED_LOADS
-        optimizer.plan_stability_scope = scope
-        optimizer.plan_stability_weight = (
-            0.0 if scope == plan_stability.SCOPE_OFF
-            else max(0.0, float(self.plan_stability_weight or 0.0))
-        )
-        if optimizer.plan_stability_weight > 0:
-            optimizer.previous_plan = self.plan_memory.previous(plan_start, optimizer.T)
 
     def _wear_eur_per_wh(self):
         """The configured wear cost in EUR/Wh; anything unusable or negative is off."""
@@ -521,13 +645,19 @@ class LocalEVOptBackend(EVOptBackend):
             ct_per_kwh = float(self.battery_wear_ct_kwh or 0.0)
         except (TypeError, ValueError):
             return 0.0
-        if not ct_per_kwh > 0:  # also catches NaN
+        if math.isnan(ct_per_kwh) or ct_per_kwh <= 0:
             return 0.0
         return ct_per_kwh / 100.0 / 1000.0
 
-    def _build_optimizer(self, evopt_request, timeout, managed_loads=None,
-                         managed_load_budget_w=0.0, c_max_series=None, charge_curve=None):
-        """Construct the Optimizer object from an EVopt-format request dict."""
+    def _build_optimizer(self, evopt_request, time_limit_s, managed_loads=None,
+                         managed_load_budget_w=0.0, c_max_series=None,
+                         charge_curve=None):
+        """
+        Construct the Optimizer object from an EVopt-format request dict.
+
+        *time_limit_s* is this solve's CBC time limit, already taken from the
+        optimization's budget (see _solve_budget); None is no limit.
+        """
         # Use configured strategies (may override what the transformation put in)
         strategy = OptimizationStrategy(
             charging_strategy=self.charging_strategy,
@@ -547,6 +677,7 @@ class LocalEVOptBackend(EVOptBackend):
             p_max_imp=self.max_grid_import_w,  # None = no limit (no binary vars added)
             p_max_exp=self.max_grid_export_w,  # None = no limit (no binary vars added)
             prc_p_exc_imp=_prc_raw if _prc_raw else None,
+            p_max_grid_charge=getattr(self, "max_grid_charge_w", None),
         )
 
         batteries = []
@@ -597,16 +728,10 @@ class LocalEVOptBackend(EVOptBackend):
             p_E=ts_data.get("p_E", []),
         )
 
-        # Solver settings
-        # timeout parameter is the EOS timeout; use as an upper bound for the solver
-        solver_time_limit = self.time_limit
-        if solver_time_limit is None and timeout is not None:
-            # Leave 20% headroom vs overall EOS timeout
-            solver_time_limit = timeout * 0.8
-
+        # CBC takes no limit below a second; a budget nearly spent still gets one.
         settings = OptimizerSettings(
-            num_threads=self.num_threads,
-            time_limit=solver_time_limit,
+            num_threads=getattr(self, "num_threads", None),
+            time_limit=None if time_limit_s is None else max(1.0, float(time_limit_s)),
         )
 
         # Compute a tight Big-M from actual problem data.
@@ -698,11 +823,6 @@ class LocalEVOptBackend(EVOptBackend):
                 max_power_w=power,
                 min_runtime_slots=max(1, int(entry.get("min_runtime_slots", 1) or 1)),
                 urgent_wh=float(entry.get("urgent_wh", 0) or 0),
-                must_wh=float(entry.get("must_wh", 0) or 0),
-                must_slots=(
-                    self.to_solver_slots(entry.get("must_slots"), fill=False)
-                    if entry.get("must_slots") else None
-                ),
                 start_cost_eur=float(entry.get("start_cost_eur", 0) or 0),
                 start_wear_eur=max(0.0, float(entry.get("start_wear_eur", 0) or 0)),
                 start_loss_wh=max(0.0, float(entry.get("start_loss_wh", 0) or 0)),
@@ -731,11 +851,8 @@ class LocalEVOptBackend(EVOptBackend):
         """Local midnight of this run's clock - slot 0 of every EOS array it handles."""
         return local_midnight(self.time_zone, self._now())
 
-    # Per-slot fields of a managed-load record, with what pads a slot that has none.
-    _RECORD_SLOT_FIELDS = (
-        ("feasible", True), ("efficiency", 1.0), ("day_index", -1),
-        ("must_slots", False),
-    )
+    # Per-slot record fields and their padding; undescribed slots stay closed.
+    _RECORD_SLOT_FIELDS = (("feasible", False), ("efficiency", 1.0), ("day_index", -1))
     # Physical per-slot series: the last value is carried on rather than a fill.
     _RECORD_CARRIED_FIELDS = ("power_w",)
     _STORE_SLOT_FIELDS = ("loss_w_per_k", "ambient_c", "cop", "gain_wh")
@@ -744,21 +861,14 @@ class LocalEVOptBackend(EVOptBackend):
         """
         *entry* with its per-slot fields counted from this run's midnight.
 
-        The manager builds its records on its own five-minute cycle and stamps them
-        with the midnight that cycle counted from. For the first minutes of a day the
-        two disagree: a record from 23:59 rotated by a 00:03 clock handed the solver
-        yesterday's slots - yesterday's air temperatures, COPs and sun for the house -
-        and the plan came back on today's grid while the manager still read it on
-        yesterday's, so the slot that was running read as unplanned. Re-indexed here,
-        the solver sees the right hours whichever side of midnight the record was made.
-        A record without an anchor is taken as already on this run's grid.
+        The manager stamps its records with the midnight its own cycle counted from.
+        For the first minutes of a day that is not this run's: a record from 23:59
+        rotated by a 00:03 clock handed the solver yesterday's air temperatures and
+        COPs. Re-indexed here, the solver sees the right hours whichever side of
+        midnight the record was made. Without an anchor it is taken as on this grid.
         """
-        stamp = entry.get("anchor")
-        if not stamp:
-            return entry
-        try:
-            anchor = datetime.fromisoformat(str(stamp))
-        except (TypeError, ValueError):
+        anchor = parse_anchor(entry.get("anchor"))
+        if anchor is None:
             return entry
         shift = slots_between(anchor, self._run_anchor(), self.time_frame_base)
         if shift == 0:
@@ -782,8 +892,7 @@ class LocalEVOptBackend(EVOptBackend):
             for key in self._STORE_SLOT_FIELDS:
                 values = store.get(key)
                 if values:
-                    # A physical series is carried on, not zeroed: the last known
-                    # air temperature beats 0 C for the slots the record never had.
+                    # Carried on, not zeroed: the last air temperature beats 0 C.
                     store[key] = reanchor(values, shift, values[-1])
             moved["store"] = store
         return moved
@@ -876,7 +985,8 @@ class LocalEVOptBackend(EVOptBackend):
             return None
         return self.to_solver_slots(values, fill=1.0)
 
-    def _managed_load_cost(self, optimizer, evopt_request, evopt_response, timeout):
+    def _managed_load_cost(self, optimizer, evopt_request, evopt_response,
+                           remaining_s):
         """
         What the household actually pays extra for the loads, per Wh.
 
@@ -900,8 +1010,20 @@ class LocalEVOptBackend(EVOptBackend):
         if placed_wh <= 0:
             return None
 
+        # An exactly planned charging curve holds the baseline too: without it the
+        # battery could charge faster without the loads than with them, and that
+        # difference would be booked as the loads' cost.
+        batteries = getattr(optimizer, "batteries", None) or []
+        charge_curve = getattr(batteries[0], "charge_curve", None) if batteries else None
         try:
-            baseline = self._build_optimizer(evopt_request, timeout, None)
+            # What is left of the optimization's budget, with a floor: the plan is
+            # already settled, and this battery-only solve is fast.
+            baseline = self._build_optimizer(
+                evopt_request,
+                None if remaining_s is None else max(BASELINE_MIN_SECONDS, remaining_s),
+                None,
+                charge_curve=charge_curve,
+            )
             baseline_response = baseline.solve()
         except Exception:  # pylint: disable=broad-except
             logger.exception("[OPT-LocalEVopt] baseline solve failed - reporting no cost")

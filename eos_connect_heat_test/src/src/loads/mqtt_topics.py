@@ -109,8 +109,9 @@ def _topics_for(manager, item):
         "device_class": "energy",
         "icon": "mdi:calendar-clock",
     }
-    # What the plan wants it to draw right now - the setpoint for a modulating
-    # appliance, which a release flag cannot carry.
+    # What the plan counts it at right now - for a modulating heat pump the power
+    # curve's figure. For display: the release decides whether it runs, its own
+    # controller how hard.
     topics[f"{base}/planned_power_w"] = {
         "name": f"{label} Planned Power",
         "unit": "W",

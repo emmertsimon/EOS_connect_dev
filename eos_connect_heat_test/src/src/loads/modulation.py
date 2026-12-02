@@ -56,7 +56,11 @@ def parse_modulation(text):
         text = str(text).strip()
         if not text:
             return []
-        parts = re.split(r"[;\n]", text) if (";" in text or "\n" in text) else text.split(",")
+        parts = (
+            re.split(r"[;\n]", text)
+            if (";" in text or "\n" in text)
+            else text.split(",")
+        )
         raw = [p.strip() for p in parts if p.strip()]
     points = {}
     for item in raw:

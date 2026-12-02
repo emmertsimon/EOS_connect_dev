@@ -21,9 +21,9 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 try:  # running from src/ — src/ is on sys.path
-    from timeseries_grid import local_midnight, reanchor, slots_between
+    from timeseries_grid import local_midnight, parse_anchor, reanchor, slots_between
 except ImportError:  # imported as src.loads (tests)
-    from ..timeseries_grid import local_midnight, reanchor, slots_between
+    from ..timeseries_grid import local_midnight, parse_anchor, reanchor, slots_between
 
 from .ambient_bias import IMPLAUSIBLE_GAP_K, MAX_OFFSET_K, AmbientBias
 from .contribution import (
@@ -198,12 +198,6 @@ def _padded(mask, length):
     return values + [True] * (length - len(values))
 
 
-def _padded_off(mask, length):
-    """A per-slot mask at the horizon length, missing slots *not* included."""
-    values = [bool(value) for value in (mask or [])][:length]
-    return values + [False] * (length - len(values))
-
-
 def _padded_efficiency(values, length):
     """An efficiency series at the horizon length, or None for a load without one."""
     if not values:
@@ -225,19 +219,6 @@ def _padded_curve(curve, length):
     if not isinstance(curve, dict) or not curve.get("base_w"):
         return None
     return {**curve, "base_w": _padded_series(curve["base_w"], length)}
-
-
-def _parse_anchor(value):
-    """A midnight anchor from the optimizer's response, or None when it has none."""
-    if isinstance(value, datetime):
-        return value
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
-        logger.debug("[LOADS] unreadable schedule anchor %r - ignoring it", value)
-        return None
 
 
 @dataclass
@@ -270,6 +251,10 @@ class ManagedLoadManager:
         # measured *against* how often a schedule is actually expected - see
         # _schedule_max_age - and the manager cannot know it without being told.
         self.scheduler_interval = scheduler_interval
+        # The optimizer's average run time, in seconds, refreshed after every run. A
+        # schedule arrives at the *end* of a run, so a slow solver widens the gap
+        # between schedules by its own duration.
+        self.scheduler_runtime = None
         # Injectable so tests can pin "now". Every planning decision depends on which
         # slot the current moment falls in, so a suite that reads the wall clock passes
         # in the morning and fails after lunch.
@@ -597,10 +582,15 @@ class ManagedLoadManager:
         cycle, right for a small fast app and too eager beside a slow one. An
         interval of zero or less is "unknown": the old cycle-based age stands, which
         leaves a fast external solver as it was and never makes anything worse.
+
+        The solver's own run time comes on top: the schedule lands when a run ends,
+        and a run that takes minutes moves that end by minutes. Ignoring it fired
+        this warning between every pair of runs of a 20-minute solve (#366).
         """
         interval = int(self.scheduler_interval or 0)
         if interval > 0:
-            return interval * 2 + SCHEDULER_GRACE_SECONDS
+            runtime = max(0, int(self.scheduler_runtime or 0))
+            return interval * 2 + runtime + SCHEDULER_GRACE_SECONDS
         return max(120, self.cycle_seconds * 2)
 
     def schedulable(self):
@@ -655,26 +645,19 @@ class ManagedLoadManager:
                 # (loads.power_curve). Absent for an appliance at its rating.
                 "power_w": _padded_series(demand.power_w, slots),
                 "power_curve": _padded_curve(demand.power_curve, slots),
-                "value_eur_per_wh": self._value_of(item),
+                "value_eur_per_wh": self._value_of(item, demand),
                 "feasible": _padded(demand.feasible, slots),
                 # Per slot, what a Wh is worth against the best slot; the demand above
                 # is in those units. Absent means every slot is equal.
                 "efficiency": _padded_efficiency(demand.efficiency, slots),
                 "exclusive_group": item.exclusive_group,
                 "min_runtime_slots": item.min_runtime_slots(ctx) if ctx else 1,
-                # The charge a soft or hard limit calls for, and where it counts. It
-                # replaces the urgent amount wherever the model states one: urgency
-                # asked for the whole horizon's demand at once, which a window or an
-                # on/off run could not hold, and the model went infeasible.
-                "must_wh": round(float(getattr(demand, "must_wh", 0.0) or 0.0), 1),
-                "must_slots": (
-                    _padded_off(demand.must_slots, slots)
-                    if getattr(demand, "must_wh", 0.0) else []
-                ),
+                # A hard floor, but not for a store under a limit: its value already
+                # outbids every tariff, and a floor the slots it may use cannot hold
+                # makes every solve infeasible.
                 "urgent_wh": (
                     float(demand.total_wh)
-                    if demand.urgent and demand.store is None
-                    and not getattr(demand, "must_wh", 0.0)
+                    if demand.urgent and demand.store is None and not demand.uncapped
                     else 0.0
                 ),
                 "store": demand.store,
@@ -735,7 +718,7 @@ class ManagedLoadManager:
         """
         if not isinstance(schedules, dict):
             return 0
-        anchor = _parse_anchor(anchor)
+        anchor = parse_anchor(anchor)
 
         # The optimizer answers far more often than this module polls - every two
         # minutes against a five-minute cycle on a live install - so the context from
@@ -828,7 +811,7 @@ class ManagedLoadManager:
         current_slot = int((now - ctx.anchor).total_seconds() // self.time_frame_base)
         return replace(ctx, now=now, current_slot=current_slot)
 
-    def _value_of(self, item):
+    def _value_of(self, item, demand=None):
         """
         What a Wh delivered to this load is worth, which is also its price limit.
 
@@ -836,8 +819,13 @@ class ManagedLoadManager:
         prefers running to not running, so the demand is met whatever it costs - but
         finite, so an unreachable target still degrades to a short plan rather than to
         an unbounded objective.
+
+        A demand whose price limit does not hold - a store under its soft or hard
+        limit - is worth the same as a load with none: where it may run is the
+        feasibility mask's business, and inside it the cheapest slots still win.
         """
-        if item.max_price_eur_per_wh is not None:
+        uncapped = demand is not None and demand.uncapped
+        if item.max_price_eur_per_wh is not None and not uncapped:
             return float(item.max_price_eur_per_wh)
         prices = self._series(self.sources.price, self.horizon_hours) or [0.0]
         return max(max(prices) * 10.0, UNCAPPED_VALUE_EUR_PER_WH)
@@ -948,8 +936,9 @@ class ManagedLoadManager:
         """
         The power the last plan gives *item* in the slot that is running, in W.
 
-        For a modulating appliance this is the setpoint the plan wants - something a
-        release flag alone cannot carry. None before the first plan.
+        For a modulating heat pump that is the power curve's figure for the slot - what
+        the plan counts it at, not a setpoint: the release decides whether it runs, its
+        own controller how hard. None before the first plan.
 
         Read from *now*, as `adopt_schedules` does and for the same reason: the context
         of the last poll cycle is up to a cycle old, and its slot may have ended. Asked
@@ -1693,6 +1682,13 @@ class ManagedLoadManager:
 
         if sample["ambient_c"] is None:
             return
+
+        # Whether the heat pump's controller had the circuit off, where a circuit
+        # sensor says so: a sample taken then shows a pump that was not allowed to
+        # run, not one that chose not to, and anything learning from runs can tell
+        # the two apart. Only recorded where the sensor is configured.
+        if getattr(item.model, "circuit_sensor", "") and hasattr(item.model, "circuit_off"):
+            sample["circuit_off"] = bool(item.model.circuit_off(ctx)[0])
 
         self.stats.samples_recorded += 1
         self._remember_medium(item.id, sample.get("timestamp"), sample.get("medium_c"))

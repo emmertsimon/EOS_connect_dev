@@ -791,7 +791,7 @@ class ControlsManager {
             // The manager plans in absolute slots since the server's local
             // midnight; the live index comes from the controls payload rather
             // than the browser clock.
-            const currentSlot = ChartManager.payloadSlot(
+            const currentSlot = Slots.payloadSlot(
                 data_controls, slotSeconds, new Date()
             );
 
@@ -1336,8 +1336,15 @@ class ControlsManager {
             };
         }
 
-        const detail = `Heat loss from ${loss} cooling and efficiency from ${cop} `
-            + 'heating periods, measured rather than assumed.';
+        // A loss the observations could not yet explain is held at the configured
+        // value; saying it was measured would present a guess as a fit. Older states
+        // carry no flag and keep the previous wording.
+        const detail = model.loss_identified === false
+            ? `Efficiency from ${cop} heating periods. The heat loss is still the `
+                + `configured value &mdash; ${loss} cooling periods do not yet explain `
+                + 'it well enough to measure.'
+            : `Heat loss from ${loss} cooling and efficiency from ${cop} `
+                + 'heating periods, measured rather than assumed.';
 
         // A poor fit after the observations are in is not "keep waiting" - it is
         // either something still held at a guess, which the notes below name, or
@@ -1450,13 +1457,13 @@ class ControlsManager {
             return '';
         }
 
-        const slotsPerHour = Math.max(1, Math.round(3600 / slotSeconds));
-        const slotsPerDay = 24 * slotsPerHour;
+        const slotsPerHour = Slots.slotsPerHour(slotSeconds);
+        const slotsPerDay = Slots.slotsPerDay(slotSeconds);
 
         // Slot 0 is the server's local midnight today, by the same convention
         // the optimizer array uses - taken from the controls payload's anchor,
         // with the browser's midnight as the legacy fallback.
-        const slotStart = i => ChartManager.slotStartTime(
+        const slotStart = i => Slots.slotStartTime(
             data_controls, i, slotSeconds
         );
 

@@ -119,16 +119,36 @@ def slots_between(earlier_anchor, later_anchor, time_frame_base):
     """
     Whole slots from one midnight anchor to another - 96 across an ordinary night at
     quarter hours, 92 or 100 across a DST night. 0 when either anchor is missing.
+
+    When only one of them carries a zone (a part of the program configured without a
+    time zone counts naive local time) the two are compared as wall-clock times.
     """
     if earlier_anchor is None or later_anchor is None:
         return 0
-    # Through UTC: two datetimes sharing one zoneinfo object subtract as wall time,
-    # which would make a 25-hour night 24 hours long.
-    if earlier_anchor.tzinfo is not None and later_anchor.tzinfo is not None:
+    early_aware = earlier_anchor.tzinfo is not None
+    late_aware = later_anchor.tzinfo is not None
+    if early_aware and late_aware:
+        # Through UTC: two datetimes sharing one zoneinfo object subtract as wall
+        # time, which would make a 25-hour night 24 hours long.
         earlier_anchor = earlier_anchor.astimezone(timezone.utc)
         later_anchor = later_anchor.astimezone(timezone.utc)
+    elif early_aware or late_aware:
+        earlier_anchor = earlier_anchor.replace(tzinfo=None)
+        later_anchor = later_anchor.replace(tzinfo=None)
     seconds = (later_anchor - earlier_anchor).total_seconds()
     return int(round(seconds / float(time_frame_base)))
+
+
+def parse_anchor(value):
+    """A midnight anchor from a datetime or its ISO text, or None when there is none."""
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def reanchor(series, shift, fill, length=None):

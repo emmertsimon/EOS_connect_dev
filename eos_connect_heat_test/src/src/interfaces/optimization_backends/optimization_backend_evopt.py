@@ -18,6 +18,7 @@ import logging
 import time
 import json
 import os
+import threading
 from datetime import datetime
 
 try:  # running from src/ — src/ is on sys.path
@@ -64,19 +65,39 @@ def one_clock_per_run(method):
 
     One reading, taken as the run starts, keeps both directions on the same slot. A
     nested call (a subclass's optimize calling into the base) keeps the outer reading.
+    The reading is kept per thread and per backend, so a second run started from
+    another thread (e.g. a manual trigger while the scheduler is running) takes its
+    own reading instead of borrowing or clearing this one.
     """
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        if getattr(self, "_run_now", None) is not None:
+        pins = _run_clock_pins()
+        if id(self) in pins:
             return method(self, *args, **kwargs)
-        self._run_now = datetime.now(self.time_zone)
+        pins[id(self)] = datetime.now(self.time_zone)
         try:
             return method(self, *args, **kwargs)
         finally:
-            self._run_now = None
+            pins.pop(id(self), None)
 
     return wrapper
+
+
+_RUN_CLOCK = threading.local()
+
+
+def _run_clock_pins():
+    """This thread's pinned run clocks, by backend id - see `one_clock_per_run`."""
+    pins = getattr(_RUN_CLOCK, "pins", None)
+    if pins is None:
+        pins = _RUN_CLOCK.pins = {}
+    return pins
+
+
+def pinned_run_clock(backend):
+    """The clock reading the current thread's run of `backend` holds, or None."""
+    return _run_clock_pins().get(id(backend))
 
 
 class EVOptBackend:
@@ -692,7 +713,7 @@ class EVOptBackend:
 
     def _now(self):
         """The moment this run is planned from - see `one_clock_per_run`."""
-        pinned = getattr(self, "_run_now", None)
+        pinned = pinned_run_clock(self)
         return pinned if pinned is not None else datetime.now(self.time_zone)
 
     def _calculate_time_parameters(self):
@@ -901,6 +922,7 @@ class EVOptBackend:
         charging_power = full_arrays["charging_power"]
         discharging_power = full_arrays["discharging_power"]
         grid_import = full_arrays["grid_import"]
+        grid_export = full_arrays.get("grid_export") or []
 
         # Determine c_max and d_max (fallback to observed max)
         c_max = battery_params["c_max"]
@@ -948,8 +970,13 @@ class EVOptBackend:
 
                 ac_charge.append(max(0.0, min(1.0, frac)))
 
-                # dc_charge: 1 if charging, 0 otherwise
-                dc_charge.append(1.0 if cp > 0.0 else 0.0)
+                # dc_charge: may PV charge the battery? With PV charge control on
+                # this caps the real charge power, so 0 must mean the plan sends
+                # PV to the grid instead - not merely that it expects no surplus.
+                # A slot planned without export has nothing to protect: PV that
+                # turns out higher than forecast belongs in the battery.
+                ge = float(grid_export[i]) if i < len(grid_export) else 0.0
+                dc_charge.append(1.0 if cp > 0.0 or ge <= 1e-6 else 0.0)
             else:
                 ac_charge.append(0.0)
                 dc_charge.append(0.0)

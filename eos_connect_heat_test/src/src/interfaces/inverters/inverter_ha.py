@@ -16,10 +16,9 @@ import requests
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
 
 logger = logging.getLogger("__main__").getChild("InverterHA")
-logger.setLevel(logging.INFO)
 
 
-class InverterHA(BaseInverter):
+class InverterHA(BaseInverter):  # pylint: disable=too-many-instance-attributes
     """
     Inverter implementation that controls batteries via Home Assistant service calls.
 
@@ -51,6 +50,11 @@ class InverterHA(BaseInverter):
     CHARGE_LIMIT_REFRESH_S = 600
     # After a failed call the same value is not tried again for this long.
     CHARGE_LIMIT_RETRY_S = 60
+    # A new limit closer than this to the one HA already has waits for the refresh.
+    # The limit moves in small steps as the SOC climbs the curve; without a deadband
+    # every one of them was a service call (and, behind it, a register write).
+    # Going to or from 0 W - charging stops or resumes - is always sent at once.
+    CHARGE_LIMIT_DEADBAND_W = 100
 
     def __init__(self, config: dict):
         # HA uses url instead of address — always set address to url for HA inverters
@@ -313,9 +317,10 @@ class InverterHA(BaseInverter):
         """Run the ``charge_limit`` service calls with ``{{ power }}`` = *power_w*.
 
         Called on every control cycle; HA only hears about it when the value
-        changes, every ``CHARGE_LIMIT_REFRESH_S`` as a refresh, and - after a
-        failed call - again once ``CHARGE_LIMIT_RETRY_S`` has passed. A call
-        already under way is not queued behind: the next cycle catches up.
+        moves by ``CHARGE_LIMIT_DEADBAND_W`` or more (or to or from 0 W), every
+        ``CHARGE_LIMIT_REFRESH_S`` as a refresh with the current value, and -
+        after a failed call - again once ``CHARGE_LIMIT_RETRY_S`` has passed. A
+        call already under way is not queued behind: the next cycle catches up.
 
         Returns None without a ``charge_limit`` sequence, otherwise whether the
         limit is in place.
@@ -323,15 +328,17 @@ class InverterHA(BaseInverter):
         if not self.charge_limit_sequence:
             return None
         power_w = max(0, int(round(power_w)))
-        if not self._charge_limit_lock.acquire(blocking=False):
-            return self._charge_limit_sent == power_w
+        # Not a `with`: a busy lock means "skip this cycle", not "wait for it".
+        if not self._charge_limit_lock.acquire(blocking=False):  # pylint: disable=consider-using-with
+            return self._charge_limit_unchanged(self._charge_limit_sent, power_w)
         try:
             since = time.monotonic() - self._charge_limit_tried_at
-            if power_w == self._charge_limit_sent and since < self.CHARGE_LIMIT_REFRESH_S:
-                return True
-            if (
-                power_w == self._charge_limit_tried
-                and self._charge_limit_sent != power_w
+            if self._charge_limit_unchanged(self._charge_limit_sent, power_w):
+                if since < self.CHARGE_LIMIT_REFRESH_S:
+                    return True
+            elif (
+                self._charge_limit_sent is None
+                and self._charge_limit_unchanged(self._charge_limit_tried, power_w)
                 and since < self.CHARGE_LIMIT_RETRY_S
             ):
                 return False
@@ -352,6 +359,14 @@ class InverterHA(BaseInverter):
             return False
         finally:
             self._charge_limit_lock.release()
+
+    def _charge_limit_unchanged(self, known_w, power_w):
+        """Whether *power_w* is close enough to *known_w* not to need a call."""
+        if known_w is None:
+            return False
+        if power_w == 0 or known_w == 0:
+            return power_w == known_w  # stopping or resuming charging is never noise
+        return abs(power_w - known_w) < self.CHARGE_LIMIT_DEADBAND_W
 
     def get_battery_info(self) -> dict:
         """Return battery info. HA does not provide direct battery data."""

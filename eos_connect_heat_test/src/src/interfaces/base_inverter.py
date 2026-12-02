@@ -2,7 +2,6 @@ from abc import ABC, abstractmethod
 import logging
 
 logger = logging.getLogger("__main__").getChild("BaseInverter")
-logger.setLevel(logging.INFO)
 
 
 class BaseInverter(ABC):
@@ -164,7 +163,6 @@ class BaseInverter(ABC):
         is in place.
         """
         del power_w  # not used by inverters without a separate charge limit
-        return None
 
     def disconnect(self):
         """Session schließt sich selbst."""

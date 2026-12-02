@@ -93,8 +93,8 @@ AIR_COEFFICIENT_LIMIT = 0.06
 # Nor does a heat pump get worse as the air it draws from warms. A falling slope is the
 # windows mixing in something the air did not cause - a hotter tank in the afternoon,
 # a defrost, a tap left running - and planned on, it moves work into the cold hours,
-# exactly the wrong way: a live hot-water tank fitted -0.009 (2.74 at 7 C, 2.58 at
-# 15 C) and would have been heated at night. The floor is flat: no slope at all.
+# exactly the wrong way: a hot-water tank fitted on such windows would be heated at
+# night. The floor is flat: no slope at all.
 AIR_COEFFICIENT_MIN = 0.0
 
 # A cover cannot make a store lose heat faster than no cover, and no cover cuts losses
@@ -150,11 +150,11 @@ COP_FIT_MIN_SPAN_K = 3.0
 # What the configured slope is worth in the heat-meter fit, as windows spread evenly
 # over a reference range of air temperatures. The windows pin a slope only as well as
 # their air temperatures spread, and a prior worth a fixed *count* of windows does not
-# know that: four kelvin of autumn (8-12 C, 23 windows) put a live floor-heated house
-# at 0.17 COP/K, twice what its meter had shown, and extrapolated that to 2.6 at 0 C
-# where the meter had read 3.4 a week earlier. Weighed by spread instead, the prior
-# carries a narrow autumn and fades once a winter's range is in the history - at 15 K
-# of spread and a few dozen windows the data has over 90 % of the say.
+# know that: a few kelvin of autumn and a couple of dozen windows can fit a slope
+# twice the real one, and extrapolated to a frost that plans cold nights as markedly
+# dearer than they are. Weighed by spread instead, the prior carries a narrow autumn
+# and fades once a winter's range is in the history - at 15 K of spread and a few
+# dozen windows the data has over 90 % of the say.
 COP_SLOPE_PRIOR_WINDOWS = 4.0
 COP_SLOPE_REFERENCE_SPAN_K = 15.0
 
@@ -169,14 +169,17 @@ WEIGHT_HALF_LIFE_HOURS = 7 * 24.0
 # physical bounds and from holding the slope when the ambient never varied, not from
 # leaning on the configuration.
 RIDGE_SAMPLES = 2.0
-# Windows the loss needs before the fit may move it off the configured value. A house
-# yields a usable window rarely - a room average moves by tenths of a kelvin while
-# tens of kWh/K of mass sit behind it - and four of them put a renovated 170 m2 house
-# anywhere between 8 and 70 W/K from one restart to the next. Below this the loss is
-# held at its prior exactly like an unidentified cover or sun term.
+# Windows the loss needs before the fit may move it off the configured value. A store
+# yields a usable window rarely - a house's room average moves by tenths of a kelvin
+# while tens of kWh/K of mass sit behind it - and a handful of such windows can put the
+# fitted loss anywhere within a factor of several from one restart to the next. Below
+# this the loss is held at its prior exactly like an unidentified cover or sun term.
 LOSS_FIT_MIN_ROWS = 12
-# Share of the windows' heat flow a fitted loss has to explain to be kept. Measured on
-# a house with a metered COP: 6 % - the windows were noise, and the loss with them.
+# Share of the windows' heat flow a fitted loss has to explain to be kept, measured as
+# 1 - RMS(residual) / RMS(signal) - the same figure as `fit_quality`. It is uncentred
+# (the signal is not taken about its mean), so it reads higher than an R2 would: 0.3
+# here is an R2 of about 1 - 0.7**2 = 0.51 on a signal centred on zero. Below it the
+# windows are noise as far as the loss is concerned, and the loss with them.
 LOSS_FIT_MIN_QUALITY = 0.3
 
 # A house learns its capacity, loss and free heat from how well it forecast instead
@@ -194,19 +197,85 @@ def _clamp(value, low, high):
     return max(low, min(high, value))
 
 
-def _explained(estimate, weights, design, targets):
-    """Share of the targets' weighted RMS that *estimate* accounts for, 0 to 1."""
-    total = sum(weights)
-    if total <= 0:
+_WARNED_FALLING_AIR = set()
+
+
+def _warn_falling_air_coefficient(value):
+    """Say once per value that a configured falling COP slope is used as flat."""
+    if value in _WARNED_FALLING_AIR:
+        return
+    _WARNED_FALLING_AIR.add(value)
+    logger.warning(
+        "[LOADS] cop_air_coeff %.4f is below 0 - a heat pump does not get worse as its "
+        "air warms, so it is used as 0. Set it to 0 or above to silence this; the web "
+        "form no longer accepts a negative value.", value,
+    )
+
+
+def _rms_error(theta, weights, design, targets):
+    """Weighted RMS of what *theta* fails to explain, in watts; None without weight."""
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        return None
+    error = 0.0
+    for i, weight in enumerate(weights):
+        predicted = sum(design[i][col] * theta[col] for col in range(len(theta)))
+        error += weight * (targets[i] - predicted) ** 2
+    return math.sqrt(error / total_weight)
+
+
+def _rms(weights, targets):
+    """Weighted RMS of what the model is trying to explain, in watts; None without weight."""
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        return None
+    return math.sqrt(sum(w * targets[i] ** 2 for i, w in enumerate(weights)) / total_weight)
+
+
+def _explained(theta, weights, design, targets):
+    """
+    Share of the targets *theta* accounts for, 0 to 1: 1 - RMS(residual) / RMS(signal).
+
+    Uncentred, like `ThermalCalibrator.fit_quality`, which reports the same figure for
+    the bounded estimate - see LOSS_FIT_MIN_QUALITY for how it compares to an R2.
+    """
+    signal = _rms(weights, targets)
+    if not signal:
         return 0.0
-    signal = sum(w * targets[i] ** 2 for i, w in enumerate(weights)) / total
-    if signal <= 0:
-        return 0.0
-    error = sum(
-        w * (targets[i] - sum(design[i][c] * estimate[c] for c in range(len(estimate)))) ** 2
-        for i, w in enumerate(weights)
-    ) / total
-    return max(0.0, 1.0 - math.sqrt(error) / math.sqrt(signal))
+    return max(0.0, 1.0 - _rms_error(theta, weights, design, targets) / signal)
+
+
+def _settled_estimate(solve, pinned, prior_scaled, fit):
+    """
+    The refit's estimate after the rules that re-solve it, and whether the loss in it
+    was fitted: ``(estimate, loss_identified)``, ``(None, False)`` when singular.
+
+    *solve* takes a list of pinned columns; *pinned* and *prior_scaled* are the
+    refit's own and may be changed here; *fit* is ``(weights, design, targets)``,
+    one entry per window.
+    """
+    if len(fit[0]) < LOSS_FIT_MIN_ROWS:
+        pinned[2] = pinned[3] = True
+    estimate = solve(pinned)
+    if estimate is not None and estimate[1] < 0 and not pinned[1]:
+        # A falling COP slope is not a heat pump (AIR_COEFFICIENT_MIN). Re-solve with
+        # it held flat rather than clipping it afterwards, so the intercept takes back
+        # the level the slope had been carrying instead of losing it.
+        prior_scaled[1] = 0.0
+        pinned[1] = True
+        estimate = solve(pinned) or estimate
+    if estimate is None:
+        return None, False
+    loss_free = not (pinned[2] and pinned[3])
+    if loss_free and _explained(estimate, *fit) < LOSS_FIT_MIN_QUALITY:
+        # A loss the windows cannot explain is not a measurement of the loss: keep the
+        # configured one rather than whatever the noise happened to average to.
+        held_loss = list(pinned)
+        held_loss[2] = held_loss[3] = True
+        refit = solve(held_loss)
+        if refit is not None:
+            return refit, False
+    return estimate, loss_free
 
 
 def _observed_ambient(sample):
@@ -387,8 +456,11 @@ class ThermalCalibrator:
             float(loss_coefficient or 25.0), self.loss_min, self.loss_max
         )
         self.configured_cop_nominal = _clamp(float(cop_nominal or 4.0), COP_MIN, COP_MAX)
+        configured_air = float(air_coefficient or 0.0)
+        if configured_air < AIR_COEFFICIENT_MIN:
+            _warn_falling_air_coefficient(configured_air)
         self.configured_air_coefficient = _clamp(
-            float(air_coefficient or 0.0), AIR_COEFFICIENT_MIN, AIR_COEFFICIENT_LIMIT
+            configured_air, AIR_COEFFICIENT_MIN, AIR_COEFFICIENT_LIMIT
         )
         self.configured_cover_loss_factor = _clamp(
             float(cover_loss_factor or 1.0), COVER_FACTOR_MIN, 1.0
@@ -412,6 +484,8 @@ class ThermalCalibrator:
         self.slope_identified = False
         self.cover_identified = False
         self.solar_identified = False
+        # Whether the last fit moved the loss off the configured value - see refit.
+        self.loss_identified = False
         self._thin_state = None
         self.residual_w = None
         self.signal_w = None
@@ -908,8 +982,6 @@ class ThermalCalibrator:
             pinned[2 if self._thin_state == "open" else 3] = True
         if not self.solar_identified:
             pinned[4] = True
-        if len(rows) < LOSS_FIT_MIN_ROWS:
-            pinned[2] = pinned[3] = True
 
         def solve(pins):
             system = [list(row) for row in normal]
@@ -923,25 +995,12 @@ class ThermalCalibrator:
                 found[col] / scales[col] for col in range(UNKNOWNS)
             ]
 
-        estimate = solve(pinned)
-        if estimate is not None and estimate[1] < 0 and not pinned[1]:
-            # A falling COP slope is not a heat pump (AIR_COEFFICIENT_MIN). Re-solve with
-            # it held flat rather than clipping it afterwards, so the intercept takes
-            # back the level the slope had been carrying instead of losing it.
-            prior_scaled[1] = 0.0
-            pinned[1] = True
-            estimate = solve(pinned) or estimate
+        estimate, self.loss_identified = _settled_estimate(
+            solve, pinned, prior_scaled, (weights, design, targets)
+        )
         if estimate is None:
             logger.debug("[LOADS] calibration fit is singular - keeping the last estimate")
             return False
-        if not (pinned[2] and pinned[3]) and _explained(
-            estimate, weights, design, targets
-        ) < LOSS_FIT_MIN_QUALITY:
-            # A loss the windows cannot explain is not a measurement of the loss: keep
-            # the configured one rather than whatever the noise happened to average to.
-            held_loss = list(pinned)
-            held_loss[2] = held_loss[3] = True
-            estimate = solve(held_loss) or estimate
         self._apply(estimate, rows, weights, design, targets)
         if metered is not None:
             self.cop_source = "heat_meter"
@@ -957,8 +1016,9 @@ class ThermalCalibrator:
         temperature. The level is a direct measurement and needs no prior; the slope is
         held at the configured one outright until the history spans a range of air
         temperatures - the same rule the main fit applies - and pulled towards it after
-        that by a weight that falls as the spread grows (`COP_SLOPE_PRIOR_WINDOWS`). Fitted around the mean temperature of the
-        windows, so the two do not trade off against each other. On a real house the
+        that by a weight that falls as the spread grows (`COP_SLOPE_PRIOR_WINDOWS`).
+        Fitted around the mean temperature of the windows, so the two do not trade off
+        against each other. On a real house the
         level settled within two days (4.1 at 7 C against 4.0 after a fortnight) while
         the slope needed the first cold spell.
         """
@@ -1066,24 +1126,14 @@ class ThermalCalibrator:
         pool that pinned the reported confidence near 0.4 whatever the data did, which
         read as a calibration that had stopped learning.
         """
-        theta = self._theta()
-        total_weight = sum(weights)
-        if total_weight <= 0:
-            return None
-        error = 0.0
-        for i, weight in enumerate(weights):
-            predicted = sum(design[i][col] * theta[col] for col in range(UNKNOWNS))
-            error += weight * (targets[i] - predicted) ** 2
-        return round(math.sqrt(error / total_weight), 1)
+        error = _rms_error(self._theta(), weights, design, targets)
+        return None if error is None else round(error, 1)
 
     @staticmethod
     def _signal(weights, targets):
         """Weighted RMS of what the model is trying to explain, in watts."""
-        total_weight = sum(weights)
-        if total_weight <= 0:
-            return None
-        energy = sum(w * targets[i] ** 2 for i, w in enumerate(weights))
-        return round(math.sqrt(energy / total_weight), 1)
+        signal = _rms(weights, targets)
+        return None if signal is None else round(signal, 1)
 
     def _theta(self):
         """The current estimate as (a, b, k_open, k_covered)."""
@@ -1165,6 +1215,7 @@ class ThermalCalibrator:
             "slope_identified": self.slope_identified,
             "cover_identified": self.cover_identified,
             "solar_identified": self.solar_identified,
+            "loss_identified": self.loss_identified,
             "residual_w": self.residual_w,
             "signal_w": self.signal_w,
             "fit_quality": self.fit_quality(),
@@ -1214,6 +1265,12 @@ class ThermalCalibrator:
         self._restored_loss_samples = max(0, int(state.get("loss_samples", 0) or 0))
         self._restored_cop_samples = max(0, int(state.get("cop_samples", 0) or 0))
         self.slope_identified = bool(state.get("slope_identified", False))
+        # A state saved before the flag existed held a fitted loss whenever it held a
+        # loss other than the configured one.
+        self.loss_identified = bool(state.get(
+            "loss_identified",
+            not math.isclose(self.loss_coefficient, self.configured_loss_coefficient),
+        ))
         restored = state.get("confidence")
         if isinstance(restored, (int, float)):
             self._restored_confidence = _clamp(float(restored), 0.0, 1.0)

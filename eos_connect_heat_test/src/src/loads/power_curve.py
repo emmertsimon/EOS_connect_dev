@@ -50,10 +50,18 @@ FORMAT_HELP = (
 # Names accepted for each coefficient. "temp" and "house" read more naturally for a
 # house; "outdoor" for an air-source pump.
 _ALIASES = {
-    "base": "base", "p0": "base",
-    "air": "air", "outdoor": "air", "outside": "air", "ambient": "air",
-    "store": "store", "temp": "store", "house": "store", "indoor": "store",
-    "ref": "ref", "reference": "ref",
+    "base": "base",
+    "p0": "base",
+    "air": "air",
+    "outdoor": "air",
+    "outside": "air",
+    "ambient": "air",
+    "store": "store",
+    "temp": "store",
+    "house": "store",
+    "indoor": "store",
+    "ref": "ref",
+    "reference": "ref",
 }
 
 _TERM_RE = re.compile(
@@ -116,7 +124,11 @@ def parse_power_curve(text):
         text = str(text).strip()
         if not text:
             return {}
-        parts = re.split(r"[;\n]", text) if (";" in text or "\n" in text) else text.split(",")
+        parts = (
+            re.split(r"[;\n]", text)
+            if (";" in text or "\n" in text)
+            else text.split(",")
+        )
         raw = [part.strip() for part in parts if part.strip()]
     terms = {}
     for item in raw:
@@ -125,7 +137,9 @@ def parse_power_curve(text):
             raise PowerCurveError(f"'{item}' is not a term - expected {FORMAT_HELP}")
         name = _ALIASES.get(match.group("name").lower())
         if name is None:
-            raise PowerCurveError(f"'{match.group('name')}' is not a term - expected {FORMAT_HELP}")
+            raise PowerCurveError(
+                f"'{match.group('name')}' is not a term - expected {FORMAT_HELP}"
+            )
         if name in terms:
             raise PowerCurveError(f"'{name}' is given twice")
         terms[name] = _number(match.group("value"))
@@ -190,7 +204,9 @@ class PowerCurve:
     def with_coefficients(self, base_w, air_w_per_k, store_w_per_k):
         """The same curve - bounds and reference - with other coefficients."""
         return replace(
-            self, base_w=float(base_w), air_w_per_k=float(air_w_per_k),
+            self,
+            base_w=float(base_w),
+            air_w_per_k=float(air_w_per_k),
             store_w_per_k=float(store_w_per_k),
         )
 
@@ -369,7 +385,9 @@ class PowerCurveLearner:
                 | ((y_data <= 1.03 * low) & (linear <= low))
             )
             residual = np.abs(y_data - linear)
-            weight = np.where(residual <= HUBER_W, 1.0, HUBER_W / np.maximum(residual, 1e-9))
+            weight = np.where(
+                residual <= HUBER_W, 1.0, HUBER_W / np.maximum(residual, 1e-9)
+            )
             weight = weight * used
             weighted = x_data * weight[:, None]
             weighted_prior = x_prior * w_prior[:, None]
@@ -398,7 +416,7 @@ class PowerCurveLearner:
         spread = float(np.var(y_data))
         self._fitted = fitted
         self._stats = {
-            "rmse_w": round(float(np.sqrt(np.mean(error ** 2))), 1),
+            "rmse_w": round(float(np.sqrt(np.mean(error**2))), 1),
             "mae_w": round(float(np.mean(np.abs(error))), 1),
             "r2": round(1.0 - float(np.var(error)) / spread, 3) if spread > 0 else None,
             "air_span_k": round(_span(data[:, 0]), 1),

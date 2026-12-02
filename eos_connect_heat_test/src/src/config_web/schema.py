@@ -847,7 +847,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=180,
         section="eos",
         level="standard",
-        description="Timeout for optimization requests in seconds",
+        description=(
+            "Timeout for optimization requests in seconds. The built-in optimizer "
+            "spends at most 80 % of it solving, and never more than a quarter of "
+            "the optimization interval"
+        ),
         labels=[],
         help_url="config-optimizer.html#eos",
         validation={"min": 10, "max": 600},
@@ -956,11 +960,14 @@ _ALL_FIELDS: list[FieldDef] = [
         level="expert",
         description=(
             "Plan the charging curve inside the solver, at each slot's average state "
-            "of charge, instead of adjusting per-slot limits around it. Exact for "
-            "curves with a hard knee (e.g. full power to 90 %, then a steep drop), "
-            "which the default reads at the start of each slot and can overrate by "
-            "the whole drop. Slots that reach the top cost extra binaries; the extra "
-            "solving is capped at four times the plain solve (at least 5 s)"
+            "of charge, instead of adjusting per-slot limits around it. Meant for "
+            "curves from points with a hard knee (e.g. full power to 90 %, then a "
+            "steep drop), which the default reads at the start of each slot and can "
+            "overrate by the whole drop. A curve that bends upward more than twice is "
+            "merged and then planned somewhat under it - the log says by how much. "
+            "The re-solves near full take at most four times the first solve (at "
+            "least 5 s) and, together with it, stay within the solver time limit; out "
+            "of time, the plain plan stands"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#charging-curve",
@@ -1041,8 +1048,9 @@ _ALL_FIELDS: list[FieldDef] = [
         default=0,
         section="eos",
         level="expert",
-        description="Maximum grid import power (0 = no limit, uses inverter limit). "
-        "Use for grid connection limits.",
+        description="Maximum grid import power in W, for a limited grid connection "
+        "(0 = no limit). Grid charging is capped separately by "
+        "inverter.max_grid_charge_rate.",
         help_url="config-optimizer.html#eos",
         validation={"min": 0, "max": 100000},
         depends_on={"eos.source": "local_evopt"},
@@ -1082,7 +1090,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=0,
         section="eos",
         level="expert",
-        description="CBC solver time limit in seconds for built-in optimizer (0 = no limit)",
+        description=(
+            "CBC solver time limit in seconds for built-in optimizer, all solver runs "
+            "of one optimization together (0 = 80 % of the timeout). Never more than "
+            "a quarter of the optimization interval"
+        ),
         help_url="config-optimizer.html#eos",
         validation={"min": 0, "max": 600},
         depends_on={"eos.source": "local_evopt"},
@@ -1271,7 +1283,14 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Source for feed-in (export) prices",
         help_url="config-price.html#price",
         validation={
-            "choices": ["fixed", "elpris_dk", "epex_spot", "evcc", "timeseries"]
+            "choices": [
+                "fixed",
+                "elpris_dk",
+                "epex_spot",
+                "evcc",
+                "timeseries",
+                "stromligning",
+            ]
         },
         hot_reload=True,
         display_group="Feed-In Price",
@@ -1302,6 +1321,21 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Feed-In Price",
     ),
     FieldDef(
+        key="price.feed_in_token",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Stromligning grid supplier ID, optionally followed by a production "
+            "agreement's product ID (supplierId or supplierId/productId)"
+        ),
+        help_url="config-price.html#price",
+        depends_on={"price.feed_in_source": ["stromligning"]},
+        hot_reload=True,
+        display_group="Feed-In Price",
+    ),
+    FieldDef(
         key="price.feed_in_static_adder",
         field_type="float",
         default=0.0,
@@ -1317,6 +1351,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Static adjustment to the EPEX Spot price in ct/kWh (e.g., +3.5 for transport costs)",
                 "evcc": "Static adjustment to the EVCC feed-in rate in ct/kWh",
                 "timeseries": "Static adjustment to the sourced feed-in price in ct/kWh",
+                "stromligning": "Static adjustment to the Stromligning sale price in øre/kWh",
             }
         },
         # Every feed-in source applies (price + adder) * multiplier, so the
@@ -1330,6 +1365,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1351,6 +1387,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Multiplier on the EPEX Spot price (1.0 = no change, 1.05 = +5%)",
                 "evcc": "Multiplier on the EVCC feed-in rate (1.0 = no change)",
                 "timeseries": "Multiplier on the sourced feed-in price (1.0 = no change)",
+                "stromligning": "Multiplier on the Stromligning sale price (1.0 = no change)",
             }
         },
         depends_on={
@@ -1360,6 +1397,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1380,6 +1418,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Clamp to 0 when market price (EPEX Spot) goes negative",
                 "evcc": "Clamp to 0 when the EVCC feed-in rate goes negative",
                 "timeseries": "Clamp to 0 when the sourced feed-in price goes negative",
+                "stromligning": "Clamp to 0 when the Stromligning sale price goes negative",
             }
         },
         depends_on={
@@ -1389,6 +1428,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1572,9 +1612,10 @@ _ALL_FIELDS: list[FieldDef] = [
             "Your battery's own charging curve as SOC:power points, e.g. "
             "'0:6000, 90:6000, 95:3000, 100:800' (power in W, kW, or in % of the "
             "maximum charge power: '90:100%, 100:15%'). Interpolated in between and "
-            "held flat outside. Used for the live charge limit and, with the built-in "
-            "optimizer, for the plan. Empty = built-in curve (full power to 50 %, then "
-            "a steady taper)"
+            "held flat outside, rounded to 50 W (below 25 W is 0 W). Each SOC once - a "
+            "step is two points half a percent apart ('90:6000, 90.5:3200'). Used for "
+            "the live charge limit and, with the built-in optimizer, for the plan. "
+            "Empty = built-in curve (full power to 50 %, then a steady taper)"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#charging-curve",
@@ -2285,8 +2326,10 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description=(
-            "Maximum inverter grid charge rate in W — not exposed by EVCC even "
-            "when EVCC controls the battery, so this stays manual"
+            "Maximum inverter grid charge rate in W — caps grid charging in the "
+            "plan (local_evopt, EOS server) and at the inverter; PV can charge on "
+            "top up to the battery limit. Not exposed by EVCC even when EVCC "
+            "controls the battery, so this stays manual"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
@@ -2352,10 +2395,13 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description=(
             "Optional: array of Home Assistant service calls that set the battery's "
-            "maximum charge power, {{ power }} in W. EOS Connect runs them whenever its "
-            "limit changes - the charging curve, the battery temperature, and outside "
-            "grid charging also Max PV charge rate - and again every 10 minutes. "
-            "Leave empty if the inverter keeps its own limit"
+            "maximum charge power, {{ power }} in W. EOS Connect runs them when its "
+            "limit moves by 100 W or more (or to or from 0 W) and again every 10 "
+            "minutes. The limit is the charging curve and the battery temperature; "
+            "outside grid charging it is also capped at Max PV charge rate "
+            "(inverter.max_pv_charge_rate, default 5000 W), so raise that to the "
+            "battery's maximum if it can charge faster. While charging from the grid "
+            "it is the battery's maximum. Leave empty if the inverter keeps its own limit"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
@@ -2481,6 +2527,21 @@ _ALL_FIELDS: list[FieldDef] = [
             "mqtt.enabled": [True, "enabled"],
             "mqtt.ha_mqtt_auto_discovery": [True],
         },
+        display_group="Home Assistant",
+    ),
+    FieldDef(
+        key="mqtt.publish_forecast_series",
+        field_type="bool",
+        default=False,
+        section="mqtt",
+        level="expert",
+        description=(
+            "Publish the plan as time series (SOC, grid, load, PV, control, cost)"
+            " - one retained JSON message per series under eos_connect/forecast/"
+        ),
+        labels=["restart_required"],
+        help_url="config-system.html#mqtt",
+        depends_on={"mqtt.enabled": [True, "enabled"]},
         display_group="Home Assistant",
     ),
     # ===== SYSTEM (top-level settings) =====
@@ -2939,6 +3000,7 @@ _ALL_FIELDS: list[FieldDef] = [
             "(case does not matter)"
         ),
         help_url="config-managed-loads.html#managed-loads-circuit",
+        hot_reload=True,
         depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
         display_group="Temperature",
     ),
@@ -3127,8 +3189,8 @@ _ALL_FIELDS: list[FieldDef] = [
         section="managed_loads",
         level="expert",
         description=(
-            "How much the COP changes per kelvin of ambient temperature, as a fraction "
-            "of the nominal value. Refined automatically"
+            "How much the COP rises per kelvin of warmer ambient air, as a fraction "
+            "of the nominal value - never negative. Refined automatically"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-loads-calibration",
