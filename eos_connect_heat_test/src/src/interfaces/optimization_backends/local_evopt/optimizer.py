@@ -510,6 +510,15 @@ class ManagedLoadConfig:
     # see PowerCurveConfig and Optimizer._refine_power_curves.
     power_w: Optional[List[float]] = None
     power_curve: Optional[PowerCurveConfig] = None
+    # A second tier of demand (EOS_connect extension): energy the load takes only from
+    # PV surplus - a hot water tank heated past its target while the battery is full.
+    # Per slot it is capped at the forecast surplus (PV over the household load), so it
+    # can never be grid or battery energy, and it is worth boost_value_eur_per_wh per
+    # delivered Wh: 0 works it out between the feed-in tariff and what the battery makes
+    # of the same Wh, so the battery fills first (see Optimizer._boost_value). Ignored
+    # for a store planned by temperature.
+    boost_wh: float = 0.0
+    boost_value_eur_per_wh: float = 0.0
 
     @property
     def prices_starts(self):
@@ -880,6 +889,29 @@ class Optimizer:
             else:
                 self.variables['ml_on'][i] = None
 
+        # Loads sharing a machine: per step, whether this load took over or started -
+        # a hand-over is not a start, but it is not free either (see SWITCH_COST_EUR).
+        self.variables['ml_switch'] = {}
+        for i in self._switch_groups():
+            self.variables['ml_switch'][i] = [
+                self._new_var(f"ml_switch_{i}_{t}", lowBound=0, upBound=1)
+                for t in self.time_steps
+            ]
+
+        # A load with a boost tier: per slot, the part of its run that is boost - never
+        # more than the forecast PV surplus of the slot (see ManagedLoadConfig.boost_wh).
+        self.variables['ml_boost'] = {}
+        for i, load in enumerate(self.managed_loads):
+            if load.store is None and (load.boost_wh or 0) > 0:
+                self.variables['ml_boost'][i] = [
+                    self._new_var(
+                        f"ml_boost_{i}_{t}", lowBound=0,
+                        upBound=max(0.0, float(self.time_series.ft[t])
+                                    - float(self.time_series.gt[t])),
+                    )
+                    for t in self.time_steps
+                ]
+
         # Heated stores planned by temperature: the temperature after each slot, and
         # how far it strays below the comfort floor or above the storage ceiling.
         self.variables['tm'] = {}
@@ -949,6 +981,10 @@ class Optimizer:
         for i, load in enumerate(self.managed_loads):
             if load.store is not None:
                 objective += self._store_objective(i, load)
+            elif self._boost_tiers(i) is not None:
+                main, boost = self._boost_tiers(i)
+                objective += load.value_eur_per_wh * main
+                objective += self._boost_value(load) * boost
             else:
                 objective += load.value_eur_per_wh * self._delivered(i, load)
             starts = self.variables['ml_start'][i]
@@ -957,6 +993,10 @@ class Optimizer:
                 objective -= (
                     (load.start_cost_eur + load.start_wear_eur) * pulp.lpSum(starts)
                 )
+            switches = (self.variables.get('ml_switch') or {}).get(i)
+            if switches is not None:
+                # A tie-breaker, not a cost of the plan: it is not reported.
+                objective -= self.SWITCH_COST_EUR * pulp.lpSum(switches)
 
         # Final state of charge value [currency unit], as the change from the start for
         # the same reason as the store's (see `_store_objective`): a constant in the
@@ -1505,6 +1545,7 @@ class Optimizer:
         caller can see the shortfall and say so. An equality would make the whole model
         infeasible and take the household's schedule down with it.
         """
+        groups = self._switch_groups()
         for i, load in enumerate(self.managed_loads):
             run = self.variables['ml'][i]
             if load.store is not None:
@@ -1513,7 +1554,17 @@ class Optimizer:
                 self._add_store_constraints(i, load)
             else:
                 delivered = self._delivered(i, load)
-                self.problem += delivered <= max(0.0, load.demand_wh)
+                tiers = self._boost_tiers(i)
+                if tiers is None:
+                    self.problem += delivered <= max(0.0, load.demand_wh)
+                else:
+                    # The run splits per slot into the demand proper and the boost; the
+                    # boost part is held under the slot's surplus by its bound.
+                    main, boost = tiers
+                    for t, part in enumerate(self.variables['ml_boost'][i]):
+                        self.problem += part <= run[t]
+                    self.problem += main <= max(0.0, load.demand_wh)
+                    self.problem += boost <= max(0.0, load.boost_wh)
 
                 # Frost protection and the like: energy that must be placed whatever
                 # it costs, so it is a floor the value term cannot argue with.
@@ -1553,7 +1604,92 @@ class Optimizer:
                 already_running=load.already_running or load.committed_on_slots > 0,
                 exact=load.start_loss_wh > 0,
                 span_s=float(load.min_runtime_s or 0.0) or None,
+                peers=groups.get(i),
+                committed=int(load.committed_on_slots or 0),
             )
+            switches = (self.variables.get('ml_switch') or {}).get(i)
+            if switches is not None:
+                running = load.already_running or load.committed_on_slots > 0
+                for t in self.time_steps:
+                    previous = (1 if running else 0) if t == 0 else on[t - 1]
+                    self.problem += switches[t] >= on[t] - previous
+
+    def _boost_tiers(self, i):
+        """
+        A boost load's delivered energy as ``(demand proper, boost)``, in the units of
+        its best slot; None for a load without a boost.
+        """
+        parts = (self.variables.get('ml_boost') or {}).get(i)
+        if parts is None:
+            return None
+        load = self.managed_loads[i]
+        boost = pulp.lpSum(load.efficiency_at(t) * parts[t] for t in self.time_steps)
+        return self._delivered(i, load) - boost, boost
+
+    # What switching one compressor between the loads of a group costs the plan: a
+    # tie-breaker that keeps a hot water charge in one piece instead of splitting it
+    # round a heating run because hand-overs are free, far below a real start.
+    SWITCH_COST_EUR = 0.02
+
+    # Share of the way from the feed-in tariff to what the battery makes of a Wh that a
+    # Wh of PV boost is worth (see `_boost_value`).
+    BOOST_VALUE_SHARE = 0.5
+
+    def _boost_value(self, load):
+        """
+        What a Wh of PV boost is worth: its own setting, else half way from the best
+        feed-in tariff ahead to what the battery makes of the same Wh - its terminal
+        value after the charging loss and the wear. Above exporting, so surplus goes
+        into the tank rather than the grid; below the battery, so the battery fills
+        first. Never above the load's own value.
+        """
+        if (load.boost_value_eur_per_wh or 0) > 0:
+            return float(load.boost_value_eur_per_wh)
+        feed_in = max([float(p) for p in (self.time_series.p_E or [])] + [0.0])
+        if self.batteries:
+            battery = max(
+                float(bat.p_a or 0.0) * self.eta_c - float(bat.p_wear or 0.0)
+                for bat in self.batteries
+            )
+        else:
+            battery = 0.0
+        if battery <= feed_in:
+            # A battery valued at no more than exporting (a stored-price policy, a low
+            # midday tariff) gives no scale; the cheapest import ahead does - what the
+            # heat banked now saves buying later.
+            battery = self._terminal_price_eur_per_wh() * self.eta_c
+        value = feed_in + self.BOOST_VALUE_SHARE * max(0.0, battery - feed_in)
+        if load.value_eur_per_wh > 0:
+            value = min(value, float(load.value_eur_per_wh))
+        return max(value, feed_in)
+
+    def _switch_groups(self):
+        """
+        Per load, the other members of its exclusive group that have an on/off switch,
+        as ``[(on_vars, running_now, committed_on_slots), ...]`` - what
+        `_add_switching_constraints` needs to tell a hand-over on one compressor from a
+        stop and a start.
+        """
+        members = {}
+        for i, load in enumerate(self.managed_loads):
+            name = str(load.exclusive_group or "").strip()
+            if name and self.variables['ml_on'].get(i) is not None:
+                members.setdefault(name, []).append(i)
+        peers = {}
+        for indices in members.values():
+            if len(indices) < 2:
+                continue
+            for i in indices:
+                peers[i] = [
+                    (
+                        self.variables['ml_on'][j],
+                        bool(self.managed_loads[j].already_running
+                             or self.managed_loads[j].committed_on_slots > 0),
+                        int(self.managed_loads[j].committed_on_slots or 0),
+                    )
+                    for j in indices if j != i
+                ]
+        return peers
 
     def _store_values(self, load):
         """The terminal value per kelvin and the band penalty, worked out if unset."""
@@ -1871,7 +2007,7 @@ class Optimizer:
         return base * max(1, round(float(self.time_series.dt[t]) / base))
 
     def _add_switching_constraints(self, on, starts, span, already_running=False,
-                                   exact=False, span_s=None):
+                                   exact=False, span_s=None, peers=None, committed=0):
         """
         How long a run lasts, how long a rest lasts, and what a start is worth avoiding.
 
@@ -1888,11 +2024,35 @@ class Optimizer:
 
         *span* is the minimum run in steps; *span_s*, when given, the same as a
         duration, which is what counts once steps differ in length (`_held_after`).
+
+        *peers* are the other loads on the same machine (an exclusive group), as
+        ``[(on_vars, running_now), ...]``. One compressor that goes straight from the
+        house to the hot water and back is not stopped and started: a run that begins
+        in the step after a peer's ran is a hand-over and no start, and only the machine
+        as a whole stopping obliges a rest. Each load keeps its own minimum run.
+
+        *committed* is this load's committed_on_slots. Where more than one member of
+        the group is committed to a step - both running, as the sensors may say and the
+        exclusive constraint accepts - the group is not one compressor there, and the
+        step after it falls back to this load's own stop: read as the group's, the drop
+        from two to one would order a committed load to rest.
         """
+        peers = list(peers or [])
+
+        def committed_at(step):
+            """How many members of the group are committed to *step*."""
+            return int(step < committed) + sum(1 for *_, held in peers if step < held)
+
         def edge(t):
             if t == 0:
                 return 0 if already_running else on[0]
             return on[t] - on[t - 1]
+
+        def peers_before(t):
+            """How many peers ran in the step before *t* (known for step 0)."""
+            if t == 0:
+                return sum(1 for _, running, _ in peers if running)
+            return pulp.lpSum(peer[t - 1] for peer, _, _ in peers)
 
         for t in self.time_steps:
             started = edge(t)
@@ -1901,8 +2061,15 @@ class Optimizer:
 
         # A stop obliges the same rest as a run, so the solver cannot drop a single slot
         # wherever the tariff ticks up and leave the compressor cycling for nothing.
+        # With peers the stop is the machine's: nothing of the group runs any more.
         for t in range(1, self.T):
-            stopped = on[t - 1] - on[t]
+            if peers and committed_at(t - 1) <= 1:
+                stopped = (
+                    on[t - 1] + pulp.lpSum(peer[t - 1] for peer, _, _ in peers)
+                    - on[t] - pulp.lpSum(peer[t] for peer, _, _ in peers)
+                )
+            else:
+                stopped = on[t - 1] - on[t]
             for k in self._held_after(t, span, span_s):
                 self.problem += on[k] <= 1 - stopped
 
@@ -1911,16 +2078,18 @@ class Optimizer:
         # One inequality is enough: the objective pays for starts, so the solver drives
         # them to zero wherever it can and never needs the other direction pinned.
         for t in self.time_steps:
-            self.problem += starts[t] >= edge(t)
+            self.problem += starts[t] >= (edge(t) - peers_before(t) if peers else edge(t))
         if not exact:
             return
         for t in self.time_steps:
             self.problem += starts[t] <= on[t]
             if t == 0:
-                if already_running:
+                if already_running or peers_before(0) > 0:
                     self.problem += starts[0] == 0
             else:
                 self.problem += starts[t] <= 1 - on[t - 1]
+                for peer, _, _ in peers:
+                    self.problem += starts[t] <= 1 - peer[t - 1]
 
     def _refine_power_curves(self, solver, first_solve_s):
         """

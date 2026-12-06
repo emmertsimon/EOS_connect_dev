@@ -208,6 +208,9 @@ PRESETS = {
             # at its guess, while the capacity was never learned in the first place. A
             # house learns both from how well it forecast instead (house_fit).
             "learn_capacity": True,
+            # A heat meter's COP line held to the meter's own total of the last days,
+            # defrosts included (see calibration.BALANCE_DAYS).
+            "heat_balance": True,
         },
         "defaults": {
             **building.DEFAULT_INPUTS,

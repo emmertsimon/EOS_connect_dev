@@ -53,6 +53,10 @@ from .presets import (
 
 logger = logging.getLogger("__main__")
 
+# The release reason of a run a store takes on surplus alone (pv_boost_temp_c), so
+# whatever drives the appliance can tell it to go past its usual target.
+REASON_PV_BOOST = "pv boost - heating past target on surplus"
+
 
 def _as_ct_per_kwh(eur_per_wh):
     """Back to the unit the user set the limit in, or None when nothing was placed."""
@@ -76,7 +80,11 @@ def _offerable(demand):
     # solver places; offering it would only have the solver work round all-false slots.
     if (demand.detail or {}).get("circuit_off"):
         return False
-    return demand.store is not None or (demand.total_wh or 0) > 0
+    return (
+        demand.store is not None
+        or (demand.total_wh or 0) > 0
+        or (getattr(demand, "boost_wh", 0) or 0) > 0
+    )
 
 
 # How long a contribution computed internally stays valid. Long enough to survive a
@@ -549,6 +557,10 @@ class ManagedLoad:
         """
         if scheduled and demand.store is not None:
             return bool(demand.detail.get("storage_active", True))
+        # A store waiting for nothing but surplus may start: its demand then is the
+        # boost alone, which a solver only places where energy is nearly free.
+        if (getattr(demand, "boost_wh", 0) or 0) > 0 and demand.detail.get("pv_boost_only"):
+            return True
         return bool(demand.detail.get("active", demand.total_wh > 0))
 
     def _plan_only(self, demand, ctx, budget_wh):
@@ -590,6 +602,9 @@ class ManagedLoad:
                 demand.reason if (demand.detail or {}).get("circuit_off") else None
             ),
         )
+        if release.get("released") and (demand.detail or {}).get("pv_boost_only"):
+            # Says what the run is for, so the heat pump can be told to go past target.
+            release["reason"] = REASON_PV_BOOST
         release["next_release_start"] = self._next_release_start(plan, ctx)
         release["energy_needed_wh"] = round(demand.total_wh, 1)
         # What the gate was told, so the journal shows the verdict it acted on and not

@@ -20,6 +20,19 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
    Ergebnis geht wieder je Viertelstunde hinaus; Mindestlaufzeit und Tagesgrenzen zählen
    als Dauer. Nachgerechnet mit der echten Anfrage vom 06.12. (15 Uhrzeiten): Ø 13,3 → 5,5 s,
    max 34 → 13 s; der Plan der nächsten 6 h kostet nicht messbar mehr (0–0,02 €)
+9. curve.30 (nur Heiztest):
+   - COP-Bilanz (Raumheizung mit Wärmemengenzähler): die gelernte COP-Gerade wird über die
+     letzten 7 Tage gleichmäßigen Laufs (ab 30 min nach Start, Abtauen eingeschlossen) auf die
+     gezählte Wärme skaliert (0,7–1,1); `model.cop_balance` zeigt Faktor und Bilanz. Ein Zähler,
+     der im Lauf leicht fällt (Abtauen), zählt als negative Wärme statt als Reset – auch im
+     Hauslernen.
+   - Verdichtergruppe: Lasten mit gleicher `exclusive_group` (Heizen + Warmwasser) übergeben
+     ohne Start; Ruhezeit gilt erst, wenn die ganze Gruppe steht; jeder Wechsel kostet 2 ct
+     (gegen zerstückelte Ladungen).
+   - PV-Boost (`pv_boost_temp_c`, 0 = aus): Warmwasser darf über das Ziel bis zu dieser
+     Temperatur, aber nur aus vorhergesagtem PV-Überschuss je Viertelstunde und mit einem Wert
+     zwischen Einspeisung und Akku – der Akku wird zuerst voll. Im Totband startet die Ladung
+     dafür allein; die Freigabe heißt dann „pv boost - heating past target on surplus“.
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh

@@ -62,6 +62,11 @@ MIN_HEAT_KWH = 10.0
 
 # A gap in the samples longer than this leaves the slot it falls in unknown.
 MAX_SAMPLE_GAP_SECONDS = 20 * 60
+# A heat counter falling by more than this was reset; less is a defrost (see
+# calibration.HEAT_COUNTER_RESET_KWH, kept equal).
+HEAT_COUNTER_RESET_KWH = 5.0
+# Electrical power above which a falling counter counts as a defrost, not a glitch.
+DEFROST_MIN_POWER_W = 50.0
 # A slot counts when its samples cover at least this share of it.
 MIN_SLOT_COVERAGE = 0.6
 
@@ -165,7 +170,11 @@ def grid(samples, cop=None):
         heat = None
         if previous[3] is not None and current[3] is not None:
             delta = current[3] - previous[3]
-            if delta >= 0:
+            # A fall smaller than a reset while the compressor runs is a defrost taking
+            # heat back out of the house - real, and negative. A larger one, or one with
+            # the compressor off, is a reset or a glitch.
+            running = (previous[6] or 0.0) > DEFROST_MIN_POWER_W
+            if delta >= 0 or (running and delta >= -HEAT_COUNTER_RESET_KWH):
                 heat = delta * 1000.0
         if heat is None and cop is not None:
             air = previous[7] if previous[7] is not None else previous[2]

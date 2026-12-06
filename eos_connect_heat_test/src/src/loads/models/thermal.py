@@ -211,6 +211,9 @@ class ThermalStorageModel(BaseDemandModel):
         # back above it by the hysteresis - see `_limits`.
         self._soft_latched = False
         self._hard_latched = False
+        # Whether the store last waited for surplus alone (the PV boost), so a run that
+        # began that way is still one while it holds inside the deadband.
+        self._boost_run = False
 
     def _new_calibrator(self):
         calibrator = ThermalCalibrator(
@@ -315,6 +318,11 @@ class ThermalStorageModel(BaseDemandModel):
         self.soft_limit_hours = max(
             0.0, _as_float(config.get("soft_limit_hours"), 0.0) or 0.0
         )
+        # The PV boost: up to this temperature the store takes energy that is nearly
+        # free - surplus PV once the battery is full - and nothing else. Only for a
+        # store planned by energy and only through a solver; 0 or empty is off.
+        boost = _as_float(config.get("pv_boost_temp_c"))
+        self.pv_boost_temp_c = boost if boost is not None and boost > 0 else None
         hysteresis = _as_float(config.get("limit_hysteresis_k"))
         self.limit_hysteresis_k = max(
             0.0, DEFAULT_LIMIT_HYSTERESIS_K if hysteresis is None else hysteresis
@@ -699,6 +707,16 @@ class ThermalStorageModel(BaseDemandModel):
                     # does not, being under it is reason enough to start.
                     active, reason = True, REASON_SOFT_LIMIT
 
+        boost_wh, boost_only = self._pv_boost(
+            current, target, active, urgent, below_soft, circuit_off, store,
+            reference_cop or mean_cop, holding=reason == REASON_HOLDING,
+        )
+        if boost_only:
+            # Inside the deadband or past target the store waits for its next charge -
+            # except for surplus: what it takes now is worth no more than the boost, so
+            # the demand proper steps aside and the boost covers the heat to its limit.
+            total_wh = 0.0
+
         return EnergyDemand(
             kind=self.kind,
             total_wh=total_wh,
@@ -712,9 +730,15 @@ class ThermalStorageModel(BaseDemandModel):
             deadline_slot=deadline_slot,
             urgent=urgent and active,
             uncapped=uncapped,
+            boost_wh=boost_wh,
             reason=reason,
             detail={
                 "active": active,
+                # The PV boost: its ceiling, the electricity it may still take, and
+                # whether the store waits for nothing but surplus right now.
+                "pv_boost_temp_c": self.pv_boost_temp_c,
+                "pv_boost_wh": round(boost_wh, 1),
+                "pv_boost_only": bool(boost_only),
                 # The limits, and under one of them: the price limit set aside, and
                 # when the charge is due.
                 "soft_limit_c": self.soft_limit_temp_c,
@@ -795,6 +819,40 @@ class ThermalStorageModel(BaseDemandModel):
                 ),
             },
         )
+
+    def _pv_boost(self, current, target, active, urgent, below_soft, circuit_off,
+                  store, cop, holding=False):
+        """
+        The PV boost's electricity and whether it is all the store may take now.
+
+        Returns ``(boost_wh, boost_only)``. While the store charges anyway (below its
+        deadband, a limit, frost) the boost is the heat from target up to
+        ``pv_boost_temp_c``, on top of the demand. Inside the deadband or past target it
+        is the heat from where the store is to that ceiling, and *boost_only* says the
+        demand proper has to step aside for it: a start there is only worth surplus.
+
+        A run begun for the boost stays one while it holds inside the deadband
+        (*holding*): counted as an ordinary charge again, the rest of the heat to target
+        would be worth the price limit, and a passing sunny spell would buy from the
+        grid exactly the charge the deadband was holding back.
+        """
+        ceiling = self.pv_boost_temp_c
+        if (ceiling is None or store is not None or circuit_off or self.volume_m3 <= 0
+                or ceiling <= target or current >= ceiling):
+            self._boost_run = False
+            return 0.0, False
+        capacity = self.calibrator.capacity_wh_per_k()
+        boost_running = bool(holding and getattr(self, "_boost_run", False))
+        charging = bool(urgent or below_soft or (active and not boost_running))
+        start_c = max(current, target) if charging else current
+        boost_wh = thermal_to_electrical_wh(
+            max(0.0, ceiling - start_c) * capacity, cop
+        )
+        if boost_wh <= 0:
+            self._boost_run = False
+            return 0.0, False
+        self._boost_run = not charging
+        return boost_wh, not charging
 
     def power_plan(self, ctx, current, target):
         """
