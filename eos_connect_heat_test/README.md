@@ -15,6 +15,11 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
 5. Hauslernen aus den eigenen 12-h-Vorhersagen
 6. Startkosten (`start_wear_ct`, `start_loss_kwh`)
 7. Lauf über Neustart und Viertelstundenende halten
+8. Stundenraster ab 24 h (curve.29, nur Heiztest): die ersten 24 h plant der Optimierer
+   weiter in Viertelstunden, danach in ganzen Stunden (an der Uhr ausgerichtet). Das
+   Ergebnis geht wieder je Viertelstunde hinaus; Mindestlaufzeit und Tagesgrenzen zählen
+   als Dauer. Nachgerechnet mit der echten Anfrage vom 06.12. (15 Uhrzeiten): Ø 13,3 → 5,5 s,
+   max 34 → 13 s; der Plan der nächsten 6 h kostet nicht messbar mehr (0–0,02 €)
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh

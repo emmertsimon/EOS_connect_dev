@@ -49,6 +49,7 @@ from .local_evopt.optimizer import (
     probe_cbc_solver,
 )
 from .local_evopt import plan_stability
+from .local_evopt.horizon_grid import HorizonGrid
 
 logger = logging.getLogger("__main__")
 
@@ -92,6 +93,15 @@ MIN_RUN_SECONDS = 2.0
 #: loads and solves in well under a second; the floor only keeps a spent budget from
 #: turning it into a zero time limit.
 BASELINE_MIN_SECONDS = 5.0
+
+#: Beyond this many hours ahead the solver plans in steps of `COARSE_STEP_SECONDS`
+#: instead of single slots (see local_evopt.horizon_grid). Only the next hours are
+#: acted on and every plan is replaced minutes later; the far end only has to be good
+#: enough to place them against. Measured on the heat-test site, the solve time grows
+#: far faster than the slot count: 2-4 s with ~100 quarter-hour slots, 6-38 s with
+#: ~200 after midnight. 0 plans the whole horizon in slots.
+FINE_HORIZON_HOURS = 24
+COARSE_STEP_SECONDS = 3600
 
 
 class LocalEVOptBackend(EVOptBackend):
@@ -143,6 +153,7 @@ class LocalEVOptBackend(EVOptBackend):
         plan_stability_scope=plan_stability.SCOPE_MANAGED_LOADS,
         exact_charging_curve=False,
         battery_wear_ct_kwh=0.0,
+        fine_horizon_hours=FINE_HORIZON_HOURS,
     ):
         # base_url is not used in-process; pass a placeholder so parent __init__ is happy
         super().__init__(
@@ -178,6 +189,10 @@ class LocalEVOptBackend(EVOptBackend):
         self.exact_charging_curve = bool(exact_charging_curve)
         # Hot-reloadable like the strategies; read at every build, never cached.
         self.battery_wear_ct_kwh = battery_wear_ct_kwh
+        # Hours planned slot by slot before the horizon turns hourly; see HorizonGrid.
+        self.fine_horizon_hours = fine_horizon_hours
+        # The grid of the optimization in progress, for lining up the previous plan.
+        self._grid = None
         self._exact_curve_points = None  # curve points of the run in progress, logged once
         # Initialize rolling average runtime tracking (5-element circular buffer)
         self.last_optimization_runtimes = [0.0] * 5
@@ -285,12 +300,19 @@ class LocalEVOptBackend(EVOptBackend):
 
             budget_s = self._solve_budget(timeout)
             loads = self._managed_load_configs(managed_loads)
+            # Beyond the first day the solver works in hourly steps: the request and
+            # the loads go onto that grid here, the plan comes back off it below, and
+            # everything outside this method keeps seeing one value per slot.
+            grid = self._horizon_grid(evopt_request, loads)
+            self._grid = grid
+            solver_request = grid.compress_request(evopt_request)
+            solver_loads = [grid.compress_load(load) for load in loads]
             # Worked out here rather than per run: the charging curve may solve
             # several times, and every run has to be held against the same previous
             # plan, lined up from the same instant.
             plan_start = self._plan_start()
-            optimizer, evopt_response = self._solve_with_charge_curve(
-                evopt_request, eos_request, budget_s, loads,
+            optimizer, solver_response = self._solve_with_charge_curve(
+                solver_request, eos_request, budget_s, solver_loads,
                 managed_load_budget_w, charge_power_limit, plan_start,
             )
 
@@ -298,17 +320,18 @@ class LocalEVOptBackend(EVOptBackend):
             minutes, seconds = divmod(elapsed, 60)
             status_text = (
                 "best plan found within the time limit"
-                if evopt_response.get("time_limit_reached")
-                else evopt_response.get("status", "unknown")
+                if solver_response.get("time_limit_reached")
+                else solver_response.get("status", "unknown")
             )
             logger.info(
                 "[OPT-LocalEVopt] Solved in %d min %.2f sec (budget %s) — status: %s "
-                "(cbc: %s)",
+                "(cbc: %s) — %s",
                 int(minutes),
                 seconds,
                 f"{budget_s:.0f} s" if budget_s is not None else "none",
                 status_text,
                 self.cbc_path or "unresolved",
+                grid.describe(),
             )
             rounds = getattr(optimizer, "power_curve_rounds", 0) if optimizer else 0
             if rounds:
@@ -327,7 +350,7 @@ class LocalEVOptBackend(EVOptBackend):
             avg_runtime = sum(self.last_optimization_runtimes) / 5
 
             # Guard: handle infeasible / non-optimal result
-            status = evopt_response.get("status", "")
+            status = solver_response.get("status", "")
             status_lower = status.lower() if isinstance(status, str) else ""
             if status_lower in ("infeasible", "unbounded", "undefined", "not solved"):
                 logger.warning(
@@ -335,10 +358,14 @@ class LocalEVOptBackend(EVOptBackend):
                     "returning safe EOS infeasible payload.",
                     status,
                 )
-                return self._infeasible_eos_response(evopt_response), avg_runtime
+                return self._infeasible_eos_response(solver_response), avg_runtime
 
+            # Back to one value per slot, as if the solver had planned in slots.
+            evopt_response = grid.expand_response(
+                solver_response, solver_request, solver_loads
+            )
             self._write_debug_file(evopt_response, "optimize_response_local_evopt.json")
-            self.plan_memory.remember(plan_start, optimizer.plan_series())
+            self.plan_memory.remember(plan_start, grid.expand_plan(optimizer.plan_series()))
 
             eos_response = self._transform_response_from_evopt_to_eos(
                 evopt_response, evopt_request, eos_request
@@ -347,8 +374,9 @@ class LocalEVOptBackend(EVOptBackend):
             # The midnight the schedules count from: just after midnight it can differ
             # from the managed-load module's own - see `_on_run_anchor`.
             eos_response["managed_loads_anchor"] = self._run_anchor().isoformat()
+            # On the solver's grid: the counterfactual solves the same steps again.
             eos_response["managed_loads_cost"] = self._managed_load_cost(
-                optimizer, evopt_request, evopt_response,
+                optimizer, solver_request, solver_response,
                 None if budget_s is None else budget_s - (time.time() - start_time),
             )
             return eos_response, avg_runtime
@@ -387,6 +415,29 @@ class LocalEVOptBackend(EVOptBackend):
         anchor = local_midnight(self.time_zone, self._now())
         return anchor + timedelta(seconds=params["current_slot"] * self.time_frame_base)
 
+    def _horizon_grid(self, evopt_request, loads=()):
+        """
+        The solver grid of this optimization: slots for the first `fine_horizon_hours`,
+        hourly steps aligned to the clock after - see local_evopt.horizon_grid.
+        """
+        n_slots = len((evopt_request.get("time_series") or {}).get("dt") or [])
+        try:
+            hours = float(getattr(self, "fine_horizon_hours", FINE_HORIZON_HOURS) or 0)
+        except (TypeError, ValueError):
+            hours = float(FINE_HORIZON_HOURS)
+        held = max(
+            [max(int(load.committed_on_slots or 0), int(load.committed_off_slots or 0),
+                 int(load.min_runtime_slots or 1)) for load in loads or ()] or [0]
+        )
+        return HorizonGrid(
+            n_slots=n_slots,
+            slot_seconds=self.time_frame_base,
+            fine_seconds=hours * 3600.0,
+            coarse_seconds=COARSE_STEP_SECONDS,
+            first_slot_of_day=self._calculate_time_parameters()["current_slot"],
+            min_fine_slots=held,
+        )
+
     def _attach_previous_plan(self, optimizer, plan_start):
         """Hand the optimizer the last plan, lined up with this one - see plan_stability."""
         scope = self.plan_stability_scope
@@ -398,7 +449,14 @@ class LocalEVOptBackend(EVOptBackend):
             else max(0.0, float(self.plan_stability_weight or 0.0))
         )
         if optimizer.plan_stability_weight > 0:
-            optimizer.previous_plan = self.plan_memory.previous(plan_start, optimizer.T)
+            grid = getattr(self, "_grid", None)
+            if grid is None or grid.n_steps != optimizer.T:
+                optimizer.previous_plan = self.plan_memory.previous(plan_start, optimizer.T)
+            else:
+                # Remembered in slots; lined up in slots, then summed onto the steps.
+                optimizer.previous_plan = grid.compress_previous(
+                    self.plan_memory.previous(plan_start, grid.n_slots)
+                )
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     # pylint: disable=too-many-return-statements
