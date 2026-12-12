@@ -1,6 +1,6 @@
 name: "EOS connect develop + Heizung (PR 368) + Ladekurve + Ladegrenze + Modulation"
 description: "TEST: EOS-Connect-develop 0.3.43.424 mit den vorbereiteten Themen-PRs (Heizung, Speicher-Limits, Ladekurve, Akkuverschleiß). Wird lokal gebaut. Nicht gleichzeitig mit dem develop- oder stabilen Add-on laufen lassen."
-version: "0.3.43.424-prs-curve.30"
+version: "0.3.43.424-prs-curve.31"
 slug: "eos_connect_heat_test"
 url: "https://github.com/ohAnd/EOS_connect/pull/368"
 arch:

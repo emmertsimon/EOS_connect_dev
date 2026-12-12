@@ -33,6 +33,19 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
      Temperatur, aber nur aus vorhergesagtem PV-Überschuss je Viertelstunde und mit einem Wert
      zwischen Einspeisung und Akku – der Akku wird zuerst voll. Im Totband startet die Ladung
      dafür allein; die Freigabe heißt dann „pv boost - heating past target on surplus“.
+10. curve.31 (nur Heiztest): Spülmaschine & Co. (Lasten mit Energiemenge und Frist)
+   - Die Frist (`deadline_hours`) erreicht jetzt auch den Optimierer: Slots danach sind für
+     ihn gesperrt. Bisher galt sie nur im Ersatzplaner – am 12.12. plante der Optimierer eine
+     bis 04:45 fällige Spülmaschine auf 20:00 am nächsten Abend. Nach Mitternacht wird die
+     Frist auf das neue Raster umgerechnet (vorher einen Tag zu spät, auch im Ersatzplaner).
+     Speicher (Warmwasser, Heizen) bleiben unverändert.
+   - Lasten mit Ein/Aus (Mindestlaufzeit oder Startkosten): der Wert zählt nur bis zum
+     Bedarf, dafür darf der Lauf ihn um weniger als einen Schritt überschreiten. Vorher war
+     der Bedarf eine harte Obergrenze bei 10 €/kWh Wert: der Solver füllte zuerst möglichst
+     viel Energie darunter und schaute erst dann auf den Preis. Der angebrochene aktuelle
+     Slot (19:51:43 → 41 Wh) war der einzige Schritt, der noch passte – 41 ct Wert gegen 6 ct
+     Preis, Start sofort statt nachts. Nachgestellt mit den Preisen vom 12.12.: vorher Start
+     19:45, jetzt 01:45–04:45 (mit Frist) bzw. 03:45 (ohne), unabhängig von der Minute im Slot.
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh
