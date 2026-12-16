@@ -756,6 +756,7 @@ class ManagedLoadManager:
         adopted = 0
         unanswered = []
         max_age = self._schedule_max_age()
+        idle_partner = self._group_slots_left_idle(schedules, anchor, now)
         for item in self.instances:
             if not item.enabled or not item.kind_is_contingent():
                 continue
@@ -782,9 +783,13 @@ class ManagedLoadManager:
                     slots_between(anchor, ctx.anchor, self.time_frame_base),
                     0.0,
                 )
-            release = item.adopt_schedule(
-                schedule, ctx, cost=cost, planned_from=offered_at
-            )
+            item.group_slot_idle = bool(idle_partner.get(item.id))
+            try:
+                release = item.adopt_schedule(
+                    schedule, ctx, cost=cost, planned_from=offered_at
+                )
+            finally:
+                item.group_slot_idle = False
             if release is not None:
                 self._publish_release(item, release)
                 self._record_decision(item, ctx, release, origin=ORIGIN_OPTIMIZER)
@@ -802,6 +807,49 @@ class ManagedLoadManager:
             )
             self.refresh(entry_id)
         return adopted
+
+    def _group_slots_left_idle(self, schedules, anchor, now):
+        """
+        Per load, whether a partner in its exclusive group has the running slot planned
+        but no demand to use it.
+
+        The solver gives each slot of a shared compressor to one load. When that load
+        cannot run once the slot comes - a hot water tank planned from a forecast that
+        is still above the temperature its controller starts at - the slot is nobody's,
+        and a partner already running in it is better left running than stopped for
+        nothing: the next plan, which sees the tank as it is, hands the slot back
+        anyway. See `ManagedLoad._gate_on`, which only ever lets this keep a running
+        load on.
+        """
+        idle = {}
+        groups = {}
+        for item in self.instances:
+            if (item.enabled and item.kind_is_contingent() and item.exclusive_group
+                    and item.last_demand is not None):
+                groups.setdefault(item.exclusive_group, []).append(item)
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            unusable = set()
+            for item in members:
+                schedule = schedules.get(item.id)
+                ctx = self._last_ctx_for.get(item.id)
+                if schedule is None or ctx is None:
+                    continue
+                ctx = self._at_now(ctx, now)
+                if anchor is not None:
+                    schedule = reanchor(
+                        schedule,
+                        slots_between(anchor, ctx.anchor, self.time_frame_base),
+                        0.0,
+                    )
+                slot = ctx.current_slot
+                planned = 0 <= slot < len(schedule) and float(schedule[slot] or 0.0) >= 1.0
+                if planned and not ManagedLoad._active(item.last_demand, scheduled=True):
+                    unusable.add(item.id)
+            for item in members:
+                idle[item.id] = any(other != item.id for other in unusable)
+        return idle
 
     def _fresh_context(self, item, ctx_base):
         """

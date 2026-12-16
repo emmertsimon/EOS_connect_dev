@@ -126,6 +126,14 @@ PRESETS = {
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
         "default_ambient_c": 18.0,
+        # A tank cools by its insulation and by the water drawn from it, and the one
+        # loss coefficient of the calibrator cannot tell them apart: the draws read as
+        # a tank losing several times its standing loss, all day. So it learns its
+        # draws per hour of the clock apart from its standing loss (draw_profile) and
+        # plans its next charge from them - where it will actually need one.
+        "calibration": {
+            "learn_draws": True,
+        },
         "defaults": {
             "volume_m3": 0.3,
             "surface_m2": 3.5,

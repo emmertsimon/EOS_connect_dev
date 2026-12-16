@@ -3553,6 +3553,24 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Operation",
     ),
     FieldDef(
+        key="managed_loads.learn_draws",
+        field_type="bool",
+        default=True,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Hot water tank: learn the standing loss and the tap draws per hour of the "
+            "day apart (from two days of samples on), and plan one charge from the slot "
+            "the tank will be below target minus deadband - where the heat pump starts "
+            "one - until its limits are due. Off = plan from the single loss coefficient "
+            "as before"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-operation",
+        depends_on={"type": ["hot_water_tank"]},
+        display_group="Operation",
+    ),
+    FieldDef(
         key="managed_loads.soft_limit_hours",
         field_type="float",
         default=0,

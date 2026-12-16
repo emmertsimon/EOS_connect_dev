@@ -30,7 +30,7 @@ from .contribution import (
     SOURCE_PULL,
     LoadContribution,
 )
-from .gate import OverrideNotSupported, ReleaseGate
+from .gate import REASON_PLANNED, OverrideNotSupported, ReleaseGate
 from .planner import (
     NON_BLOCKING_REASONS,
     plan_price,
@@ -56,6 +56,9 @@ logger = logging.getLogger("__main__")
 # The release reason of a run a store takes on surplus alone (pv_boost_temp_c), so
 # whatever drives the appliance can tell it to go past its usual target.
 REASON_PV_BOOST = "pv boost - heating past target on surplus"
+# A running load kept on through a slot its exclusive group gave to a partner that
+# cannot use it right now (see `_gate_on`).
+REASON_GROUP_HOLD = "running on - the group partner planned here has no demand"
 
 
 def _as_ct_per_kwh(eur_per_wh):
@@ -169,6 +172,9 @@ class ManagedLoad:
         # so the manager has to be able to tell "was never offered" from "offered and
         # not answered for".
         self.offered_at = None
+        # Set by the manager for one gate decision: the running slot belongs to a
+        # partner in this load's exclusive group that has no demand right now.
+        self.group_slot_idle = False
         # Whether the reported price was measured against a run without this load, or
         # is only the tariff of the hours it occupies.
         self.last_cost_is_measured = False
@@ -592,6 +598,18 @@ class ManagedLoad:
         ) or (
             self.gate.released and self._carries_into_next_slot(demand, ctx, plan)
         )
+        # A shared compressor's slot planned for a partner that has no demand when it
+        # comes - a hot water tank still above the temperature its controller starts
+        # at - is nobody's: a load already running here keeps it rather than stopping
+        # for nothing and paying a start to resume once the next plan gives the slot
+        # back (16.12., 13:30: the heating stopped for a charge that never came). Only
+        # for a load already released: it can stop a stop, never cause a start.
+        group_hold = bool(
+            scheduled and not planned_now and active and self.gate.released
+            and self.group_slot_idle
+        )
+        if group_hold:
+            planned_now = True
         release = self.gate.evaluate(
             planned=planned_now,
             urgent=demand.urgent,
@@ -605,6 +623,10 @@ class ManagedLoad:
         if release.get("released") and (demand.detail or {}).get("pv_boost_only"):
             # Says what the run is for, so the heat pump can be told to go past target.
             release["reason"] = REASON_PV_BOOST
+        elif group_hold and release.get("released") and release.get("reason") == (
+            REASON_PLANNED
+        ):
+            release["reason"] = REASON_GROUP_HOLD
         release["next_release_start"] = self._next_release_start(plan, ctx)
         release["energy_needed_wh"] = round(demand.total_wh, 1)
         # What the gate was told, so the journal shows the verdict it acted on and not

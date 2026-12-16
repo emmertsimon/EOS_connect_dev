@@ -47,6 +47,29 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
      Preis, Start sofort statt nachts. Nachgestellt mit den Preisen vom 12.12.: vorher Start
      19:45, jetzt 01:45–04:45 (mit Frist) bzw. 03:45 (ohne), unabhängig von der Minute im Slot.
 
+11. curve.32 (nur Heiztest): Warmwasser lernt Zapfen und plant eine Ladung
+   - Der Speicher lernt Ruheverlust und Zapfprofil getrennt (`draw_profile`), in Kelvin am
+     Speicherfühler: Ruheverlust aus den ruhigen Stunden (pro K über Raum), Zapfen je
+     Uhrzeit-Stunde als gewichteter Median der Tage (nicht Mittelwert: ein Bad an einem
+     Abend macht nicht jeden Abend dazu), Wärme pro Kelvin aus den Ladungen mit
+     Wärmemengenzähler. Bisher steckte alles im einen Verlustkoeffizienten (am Heiztest
+     5,6 statt 0,7 W/(m²K)): erwartet ~1,5 K/h rund um die Uhr, echt 0,2 K/h nachts plus
+     ~7 K Zapfen am Tag. Nachgerechnet auf 10 Tagen (jeder Zeitpunkt nur mit den Daten
+     davor): Speicher in +6/+12/+24 h vorher im Mittel 4,8/8,1/13,3 K zu kalt
+     vorhergesagt, jetzt 1,1/1,5/1,4 K daneben (eher etwas zu warm); das Unterschreiten
+     von 43 °C bis 24 h voraus im Median auf 0,1–1,3 h genau, nie mehr als 1 h zu früh.
+   - Geplant wird nur noch die nächste Ladung: ab dem Slot, in dem der Speicher unter
+     Ziel − Totband fällt (dort startet die WP selbst, Bosch eco+ ~43 °C → Totband 9),
+     bis das Soft-Limit-Fenster bzw. das Hard-Limit fällig wird; ohne Preisgrenze, der
+     Solver nimmt den günstigsten Slot darin. Bleibt der Speicher den ganzen Horizont
+     darüber, wird nichts geplant – keine Blöcke mehr für Ladungen, die nie kommen. Eine
+     laufende Ladung ist die nächste Ladung. Ab zwei Tagen Daten aktiv,
+     `learn_draws: false` schaltet zurück.
+   - Verdichtergruppe: Ist der Slot dem Partner gegeben, der dann keinen Bedarf hat
+     (Warmwasser noch zu warm), läuft eine schon laufende Heizung weiter („running on -
+     the group partner planned here has no demand“) statt für nichts zu stoppen (16.12.
+     13:30). Startet nie etwas.
+
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh
 

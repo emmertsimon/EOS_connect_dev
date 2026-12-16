@@ -29,6 +29,7 @@ from .. import efficiency as slot_efficiency
 from .base import KIND_CONTINGENT, BaseDemandModel, EnergyDemand
 from .calibration import IDLE_POWER_W, ThermalCalibrator
 from .cover_habit import OBSERVED_HOURS, CoverHabit
+from .draw_profile import DrawProfile
 from ..modulation import ModulationError, factor_at, parse_modulation
 from ..power_curve import (
     PowerCurveError,
@@ -118,6 +119,7 @@ REASON_SLOT_WINDOW = "outside allowed hours"
 REASON_SLOT_SEASON = "out of season"
 REASON_SLOT_AMBIENT = "too cold to run"
 REASON_SLOT_LIMIT = "past the charge a limit calls for"
+REASON_SLOT_CHARGE = "outside the next charge"
 
 
 def _as_float(value, default=None):
@@ -199,8 +201,14 @@ class ThermalStorageModel(BaseDemandModel):
         self._apply_config(self.config)
         # What the calibrator may learn for this kind of store - see the preset. Kept so
         # a reset starts again under the same rules rather than the pool's.
-        self.calibration_options = dict(calibration or {})
+        options = dict(calibration or {})
+        # A hot water tank learns its draws apart from its standing loss (see
+        # draw_profile) and plans its next charge from them - the preset says which
+        # stores do, the entry's ``learn_draws`` can switch it off.
+        self.preset_learns_draws = bool(options.pop("learn_draws", False))
+        self.calibration_options = options
         self.calibrator = self._new_calibrator()
+        self.draw_profile = self._new_draw_profile()
         self.power_learner = self._new_power_learner()
         self.cover_habit = CoverHabit()
         # The last definite readings of the circuit sensor, as ``(off, state)``, and of
@@ -229,6 +237,11 @@ class ThermalStorageModel(BaseDemandModel):
         calibrator.cop_factor = self._modulation_factor()
         calibrator.label = self.id
         return calibrator
+
+    def _new_draw_profile(self):
+        if not self.preset_learns_draws:
+            return None
+        return DrawProfile(idle_power_w=self.standby_threshold_w or IDLE_POWER_W)
 
     def _new_power_learner(self):
         return PowerCurveLearner(
@@ -342,6 +355,10 @@ class ThermalStorageModel(BaseDemandModel):
             headroom = DEFAULT_STORAGE_HEADROOM_K
         self.storage_headroom_k = max(0.0, headroom)
 
+        # Whether this store plans its next charge from its learned draws, where its
+        # preset learns them at all (see `_draws_fit`).
+        self.learn_draws = _as_bool(config.get("learn_draws"), True)
+
         self.circuit_sensor = str(config.get("circuit_sensor") or "").strip()
         self.circuit_off_states = _parse_states(
             config.get("circuit_off_states"), DEFAULT_CIRCUIT_OFF_STATES
@@ -354,6 +371,8 @@ class ThermalStorageModel(BaseDemandModel):
         # The threshold is a pure classification change: no window, row or coefficient
         # is invalidated by it, so the fit carries over.
         self.calibrator.set_idle_threshold(self.standby_threshold_w)
+        if self.draw_profile is not None:
+            self.draw_profile.set_idle_threshold(self.standby_threshold_w)
         self.calibrator.cop_factor = self._modulation_factor()
         # A new configured curve is a new prior; the samples behind the fit stay.
         self.power_learner.set_prior(
@@ -366,6 +385,7 @@ class ThermalStorageModel(BaseDemandModel):
         """Discard what has been learned and start again from the configured values."""
         self.calibrator = self._new_calibrator()
         self.power_learner = self._new_power_learner()
+        self.draw_profile = self._new_draw_profile()
         self.cover_habit.reset()
 
     # -- configuration helpers ----------------------------------------------------------
@@ -683,7 +703,15 @@ class ThermalStorageModel(BaseDemandModel):
         # their end, so the plan sees a plain load - and still picks the cheapest of
         # them. A store planned by temperature has its floor in the band instead.
         uncapped, charge_by = False, None
-        if store is None and not circuit_off and (urgent or below_soft):
+        # A hot water tank that has learned its draws plans its next charge from them
+        # (`_next_charge`); the card's figures follow the same cooling.
+        fit = self._draws_fit(ctx) if store is None and not circuit_off else None
+        next_charge = None
+        if fit is not None:
+            capacity = self._draw_capacity(fit)
+            heat_up_wh = max(0.0, target - current) * capacity
+            losses_wh = self._draw_losses_wh(ctx, target, fit, capacity)
+        if store is None and not circuit_off and (urgent or (below_soft and fit is None)):
             feasible, feasible_reason, last = self._limit_window(
                 ctx, feasible, feasible_reason,
                 thermal_to_electrical_wh(heat_up_wh, reference_cop or mean_cop),
@@ -705,6 +733,28 @@ class ThermalStorageModel(BaseDemandModel):
                 if not urgent:
                     # The soft limit sits below the deadband as a rule, but where it
                     # does not, being under it is reason enough to start.
+                    active, reason = True, REASON_SOFT_LIMIT
+        elif fit is not None:
+            next_charge = self._next_charge(
+                ctx, current, target, fit, feasible, feasible_reason,
+                running=self.is_running(ctx.readings),
+            )
+            if next_charge is None:
+                # Above the start threshold for the whole horizon: nothing to place,
+                # and nothing to hold a slot of a shared compressor for.
+                total_wh = 0.0
+            else:
+                feasible, feasible_reason = next_charge["mask"], next_charge["reasons"]
+                # Due either way, so the price limit no longer decides whether - only
+                # the slots inside its span decide when.
+                uncapped = True
+                charge_by = ctx.anchor + timedelta(
+                    seconds=(next_charge["last"] + 1) * ctx.time_frame_base
+                )
+                total_wh = thermal_to_electrical_wh(
+                    next_charge["heat_wh"], reference_cop or mean_cop
+                )
+                if below_soft:
                     active, reason = True, REASON_SOFT_LIMIT
 
         boost_wh, boost_only = self._pv_boost(
@@ -751,6 +801,22 @@ class ThermalStorageModel(BaseDemandModel):
                 # Whether the store counts as under its soft limit - it does until it
                 # is the hysteresis above it again.
                 "below_soft_limit": bool(below_soft),
+                # A hot water tank planning by its learned draws: the next charge's
+                # span and where the tank is expected to be then, or None when the
+                # horizon needs none; and what the draws are.
+                "plans_charges": fit is not None,
+                "next_charge": (
+                    self._next_charge_detail(ctx, next_charge)
+                    if next_charge is not None else None
+                ),
+                "draws": (
+                    {
+                        "cooling_per_h": round(fit["cooling_per_h"], 5),
+                        "draw_k_per_day": round(fit["draw_k_per_day"], 1),
+                        "capacity_wh_per_k": round(self._draw_capacity(fit)),
+                        "capacity_measured": bool(fit.get("capacity_wh_per_k")),
+                    } if fit is not None else None
+                ),
                 "limit_hysteresis_k": self.limit_hysteresis_k,
                 # Whether a solver following the temperature may run it now: anywhere
                 # below the storage ceiling, because inside the band the plan - not a
@@ -937,6 +1003,194 @@ class ThermalStorageModel(BaseDemandModel):
             )
         return series
 
+    # -- a hot water tank's next charge, from its learned draws -----------------------
+
+    def _draws_fit(self, ctx):
+        """
+        The learned standing loss and draws, where this store plans its charges by them.
+
+        Only a store planned by energy whose preset learns its draws (a hot water
+        tank), unless its entry switches it off (``learn_draws: false``), and only once
+        the profile has seen enough - until then the store plans the way it always did.
+        """
+        if (self.draw_profile is None or not self.learn_draws
+                or self.planning_mode != PLAN_BY_ENERGY or self.volume_m3 <= 0):
+            return None
+        anchor = getattr(ctx, "anchor", None)
+        return self.draw_profile.fit(anchor.tzinfo if anchor is not None else None)
+
+    def _draw_capacity(self, fit):
+        """Heat per kelvin of the sensor: measured from charges, else from the volume."""
+        measured = fit.get("capacity_wh_per_k") if fit else None
+        return measured if measured else self.calibrator.capacity_wh_per_k()
+
+    @staticmethod
+    def _slot_hours_of_day(ctx):
+        """The local hour each slot starts in - by its instant, see `feasibility`."""
+        return [
+            (ctx.anchor + timedelta(seconds=index * ctx.time_frame_base))
+            .astimezone(ctx.anchor.tzinfo).hour
+            for index in range(ctx.slot_count)
+        ]
+
+    @staticmethod
+    def _cooling_k(fit, temperature, ambient, hour, hours):
+        """Kelvin lost in *hours* at *temperature*: standing loss plus that hour's draws."""
+        standing = 0.0
+        if ambient is not None:
+            standing = fit["cooling_per_h"] * max(0.0, temperature - ambient) * hours
+        return standing + fit["draw_k_per_h"][hour % 24] * hours
+
+    def _coast(self, ctx, start_c, fit, hours_of_day):
+        """
+        Where the tank goes from now without a charge: its temperature at the start of
+        each slot, the running one at *start_c*. Slots before now are None.
+        """
+        hours = ctx.hours_per_slot()
+        temperature = float(start_c)
+        series = []
+        for index in range(ctx.slot_count):
+            if index < ctx.current_slot:
+                series.append(None)
+                continue
+            series.append(temperature)
+            temperature -= self._cooling_k(
+                fit, temperature, self._ambient_at(ctx, index), hours_of_day[index],
+                hours,
+            )
+        return series
+
+    def _draw_losses_wh(self, ctx, target, fit, capacity):
+        """What the horizon takes out of a tank held at target, draws included, in Wh."""
+        hours = ctx.hours_per_slot()
+        hours_of_day = self._slot_hours_of_day(ctx)
+        kelvin = sum(
+            self._cooling_k(
+                fit, target, self._ambient_at(ctx, index), hours_of_day[index], hours
+            )
+            for index in range(max(0, ctx.current_slot), ctx.slot_count)
+        )
+        return kelvin * capacity
+
+    def _next_charge(self, ctx, current, target, fit, feasible, feasible_reason,
+                     running=False):
+        """
+        The one charge the horizon needs and the slots it belongs in, or None.
+
+        The tank is followed from now without heat (`_coast`). It needs a charge from
+        the first slot it would be below the start threshold - target less the
+        deadband, which is where the heat pump's own controller starts one: eco+ on the
+        heat-test site at about 43 C, and a release above that only holds the
+        compressor for a charge that never comes. It needs it by the last slot the
+        limits allow: the soft limit's window from the slot the tank would cross it
+        (pulled in by ``soft_limit_hours``), and before the slot it would reach the hard
+        limit. Only the allowed slots of that span open, and only the heat to target
+        from where the tank would be in them is asked for - one charge, placed by price
+        inside its span, ideally on the end of a heating run.
+
+        A tank that stays above the threshold for the whole horizon asks for nothing;
+        the charge after the next one is a later plan's business, which keeps a tank
+        to one charge a day where one a day is what it uses. A charge under way is
+        the next charge: it may go on now, up to target, rather than being stopped
+        half way because the tank already reads above its threshold again.
+        """
+        count = ctx.slot_count
+        first_slot = max(0, ctx.current_slot)
+        if first_slot >= count:
+            return None
+        hours_of_day = self._slot_hours_of_day(ctx)
+        coast = self._coast(ctx, current, fit, hours_of_day)
+        start_c = target - self.deadband_k
+        if running and current < target:
+            begin = first_slot
+        else:
+            begin = next(
+                (i for i in range(first_slot, count) if coast[i] < start_c), None
+            )
+        if begin is None:
+            return None
+        mask = list(feasible) + [True] * max(0, count - len(feasible))
+        reasons = (
+            list(feasible_reason or [])
+            + [None] * max(0, count - len(feasible_reason or []))
+        )
+
+        last = count - 1
+        hard = _as_float(self.frost_protection_temp_c)
+        if hard is not None:
+            reach = next((i for i in range(begin, count) if coast[i] <= hard), None)
+            if reach is not None:
+                last = min(last, max(begin, reach - 1))
+        soft = self.soft_limit_temp_c
+        if soft is not None:
+            cross = next((i for i in range(first_slot, count) if coast[i] < soft), None)
+            if cross is not None:
+                window_first = next((i for i in range(cross, count) if mask[i]), None)
+                if window_first is not None:
+                    window_last = window_first
+                    while window_last + 1 < count and mask[window_last + 1]:
+                        window_last += 1
+                    if self.soft_limit_hours > 0:
+                        pulled = cross + int(
+                            math.ceil(self.soft_limit_hours * ctx.slots_per_hour())
+                        ) - 1
+                        window_last = min(window_last, max(pulled, window_first))
+                    last = min(last, max(begin, window_last))
+
+        chosen = [index for index in range(begin, last + 1) if mask[index]]
+        if not chosen:
+            # The limits close in before the hours allow a charge: the first allowed
+            # run after the threshold, then. Should the tank really reach its hard
+            # limit first, the frost charge starts it there and then anyway.
+            first = next((i for i in range(begin, count) if mask[i]), None)
+            if first is None:
+                return None
+            end = first
+            while end + 1 < count and mask[end + 1]:
+                end += 1
+            chosen = list(range(first, end + 1))
+
+        if running and current < target:
+            expected_c = float(current)
+        else:
+            temperatures = [coast[index] for index in chosen]
+            expected_c = sum(temperatures) / len(temperatures)
+        heat_wh = max(0.0, target - expected_c) * self._draw_capacity(fit)
+        if heat_wh <= 0:
+            return None
+        allowed = set(chosen)
+        for index in range(count):
+            if index in allowed:
+                mask[index], reasons[index] = True, None
+            elif mask[index]:
+                mask[index], reasons[index] = False, REASON_SLOT_CHARGE
+        return {
+            "mask": mask,
+            "reasons": reasons,
+            "begin": begin,
+            "first": chosen[0],
+            "last": chosen[-1],
+            "begin_c": coast[begin],
+            "expected_c": expected_c,
+            "heat_wh": heat_wh,
+        }
+
+    @staticmethod
+    def _next_charge_detail(ctx, charge):
+        """The next charge as the card and the API show it."""
+        def at(index):
+            return (
+                ctx.anchor + timedelta(seconds=index * ctx.time_frame_base)
+            ).isoformat()
+        return {
+            "below_threshold_from": at(charge["begin"]),
+            "from": at(charge["first"]),
+            "by": at(charge["last"] + 1),
+            "threshold_reached_c": round(charge["begin_c"], 1),
+            "expected_c": round(charge["expected_c"], 1),
+            "heat_wh": round(charge["heat_wh"]),
+        }
+
     def cover_series(self, ctx, measured):
         """
         Effective cover factor for every slot of the horizon.
@@ -1050,6 +1304,11 @@ class ThermalStorageModel(BaseDemandModel):
         coefficient = self.calibrator.effective_loss_coefficient()
         own_wh = self.calibrator.internal_gain_w() * hours
         capacity_wh_per_k = self.calibrator.capacity_wh_per_k()
+        # A tank that has learned its draws cools by them, as its plan expects.
+        fit = self._draws_fit(ctx)
+        hours_of_day = self._slot_hours_of_day(ctx) if fit is not None else None
+        if fit is not None:
+            capacity_wh_per_k = self._draw_capacity(fit)
 
         temperature = float(start_c)
         projected = []
@@ -1070,6 +1329,14 @@ class ThermalStorageModel(BaseDemandModel):
             if electrical_wh > 0 and hours > 0 and self._modulation_factor() is not None:
                 # The COP the planner gave this slot: scaled by the factor at its power.
                 gained *= factor_at(self.modulation, electrical_wh / hours)
+            if fit is not None:
+                temperature += gained / capacity_wh_per_k - self._cooling_k(
+                    fit, temperature, ambient, hours_of_day[index], hours
+                )
+                if target is not None and temperature > target:
+                    temperature = float(target)
+                projected.append(round(temperature, 2))
+                continue
             gained -= loss_power_w(
                 coefficient, self.surface_m2, temperature, ambient,
                 cover[index] if isinstance(cover, list) else cover,
@@ -1159,6 +1426,8 @@ class ThermalStorageModel(BaseDemandModel):
             return False
         self._observe_cover(sample)
         learned = self.power_learner.observe(sample) if self.power_curve_active else False
+        if self.draw_profile is not None:
+            learned = self.draw_profile.observe(sample) or learned
         return bool(self.calibrator.observe(sample) or learned)
 
     def _observe_cover(self, sample):
@@ -1184,6 +1453,9 @@ class ThermalStorageModel(BaseDemandModel):
                 self._observe_cover(sample)
         if self.power_curve_active:
             self.power_learner.observe_series(rows)
+        if self.draw_profile is not None:
+            for sample in rows:
+                self.draw_profile.observe(sample)
         return self.calibrator.observe_series(rows)
 
     def status(self):
@@ -1198,5 +1470,8 @@ class ThermalStorageModel(BaseDemandModel):
             ),
             "deadband_k": self.deadband_k,
             "standby_threshold_w": self.standby_threshold_w,
+            "draws": (
+                self.draw_profile.state() if self.draw_profile is not None else None
+            ),
         })
         return state
