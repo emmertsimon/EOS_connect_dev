@@ -669,6 +669,11 @@ class ManagedLoadManager:
                 # is in those units. Absent means every slot is equal.
                 "efficiency": _padded_efficiency(demand.efficiency, slots),
                 "exclusive_group": item.exclusive_group,
+                # The machine stops when this load hands it over (Bosch after hot
+                # water): the group partner taking over pays a start.
+                "stops_on_handover": bool(
+                    item.exclusive_group and item.stops_on_handover
+                ),
                 "min_runtime_slots": item.min_runtime_slots(ctx) if ctx else 1,
                 # A hard floor, but not for a store under a limit: its value already
                 # outbids every tariff, and a floor the slots it may use cannot hold

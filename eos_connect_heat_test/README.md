@@ -69,6 +69,16 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
      (Warmwasser noch zu warm), läuft eine schon laufende Heizung weiter („running on -
      the group partner planned here has no demand“) statt für nichts zu stoppen (16.12.
      13:30). Startet nie etwas.
+12. curve.33 (nur Heiztest): Übergabe Warmwasser → Heizen zählt als Start
+   - Neu `stops_on_handover` (Verdichtergruppe, Experte): Der WP-Regler stoppt den
+     Verdichter, wenn diese Last fertig ist und der Gruppenpartner übernimmt – beim Bosch
+     nach jeder Warmwasserladung. Der folgende Lauf des Partners zählt dann im Plan als
+     Start (Verschleiß + Startverlust), die andere Richtung (Heizen → Warmwasser) bleibt
+     eine Übergabe ohne Start. Folge: Das Warmwasser landet am Ende eines Heizlaufs statt
+     davor. Am Heiztest bei wp_warmwasser einschalten.
+   - Live 16.12. (Plan WW 14:45 → Heizen 15:30) und 17.12. (Plan WW 05:15 bzw. 08:30 →
+     Heizen direkt danach): je zwei Verdichterstarts, wo einer reicht. Aus ist das LP
+     unverändert wie curve.32.
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh

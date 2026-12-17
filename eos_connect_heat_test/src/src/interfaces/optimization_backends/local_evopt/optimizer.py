@@ -499,6 +499,11 @@ class ManagedLoadConfig:
     # Loads sharing one compressor - a heat pump making both hot water and space heat -
     # name the same group, and the solver never runs two of them in the same slot.
     exclusive_group: str = ""
+    # In a group: the machine's own controller stops the compressor when this load
+    # hands it over (a Bosch heat pump going from hot water back to the house), so the
+    # partner's run that follows is a start like any other - wear, start loss, rest.
+    # The other way round stays a hand-over.
+    stops_on_handover: bool = False
     # Set for a load planned by temperature rather than by an amount of energy. The
     # demand, its value and the efficiency are then unused: the store's band and what
     # heat is worth at the end of the horizon take their place.
@@ -1698,9 +1703,11 @@ class Optimizer:
     def _switch_groups(self):
         """
         Per load, the other members of its exclusive group that have an on/off switch,
-        as ``[(on_vars, running_now, committed_on_slots), ...]`` - what
+        as ``[(on_vars, running_now, committed_on_slots, hands_over), ...]`` - what
         `_add_switching_constraints` needs to tell a hand-over on one compressor from a
-        stop and a start.
+        stop and a start. *hands_over* is False for a peer after which the machine's
+        controller stops the compressor (`stops_on_handover`): taking over from it is
+        a start.
         """
         members = {}
         for i, load in enumerate(self.managed_loads):
@@ -1718,6 +1725,7 @@ class Optimizer:
                         bool(self.managed_loads[j].already_running
                              or self.managed_loads[j].committed_on_slots > 0),
                         int(self.managed_loads[j].committed_on_slots or 0),
+                        not bool(self.managed_loads[j].stops_on_handover),
                     )
                     for j in indices if j != i
                 ]
@@ -2076,7 +2084,7 @@ class Optimizer:
         duration, which is what counts once steps differ in length (`_held_after`).
 
         *peers* are the other loads on the same machine (an exclusive group), as
-        ``[(on_vars, running_now), ...]``. One compressor that goes straight from the
+        `_switch_groups` gives them. One compressor that goes straight from the
         house to the hot water and back is not stopped and started: a run that begins
         in the step after a peer's ran is a hand-over and no start, and only the machine
         as a whole stopping obliges a rest. Each load keeps its own minimum run.
@@ -2086,12 +2094,18 @@ class Optimizer:
         exclusive constraint accepts - the group is not one compressor there, and the
         step after it falls back to this load's own stop: read as the group's, the drop
         from two to one would order a committed load to rest.
+
+        A peer marked as not handing over (`stops_on_handover`) is one after which the
+        controller stops the compressor anyway: a run of this load in the step after it
+        is a start and is paid as one. The machine is not idle for a step, so no rest
+        is asked for - the controller restarts it within minutes.
         """
         peers = list(peers or [])
+        handing = [peer for peer in peers if peer[3]]
 
         def committed_at(step):
             """How many members of the group are committed to *step*."""
-            return int(step < committed) + sum(1 for *_, held in peers if step < held)
+            return int(step < committed) + sum(1 for _, _, held, _ in peers if step < held)
 
         def edge(t):
             if t == 0:
@@ -2099,10 +2113,10 @@ class Optimizer:
             return on[t] - on[t - 1]
 
         def peers_before(t):
-            """How many peers ran in the step before *t* (known for step 0)."""
+            """How many peers that hand over ran in the step before *t*."""
             if t == 0:
-                return sum(1 for _, running, _ in peers if running)
-            return pulp.lpSum(peer[t - 1] for peer, _, _ in peers)
+                return sum(1 for _, running, _, _ in handing if running)
+            return pulp.lpSum(peer[t - 1] for peer, *_ in handing)
 
         for t in self.time_steps:
             started = edge(t)
@@ -2115,8 +2129,8 @@ class Optimizer:
         for t in range(1, self.T):
             if peers and committed_at(t - 1) <= 1:
                 stopped = (
-                    on[t - 1] + pulp.lpSum(peer[t - 1] for peer, _, _ in peers)
-                    - on[t] - pulp.lpSum(peer[t] for peer, _, _ in peers)
+                    on[t - 1] + pulp.lpSum(peer[t - 1] for peer, *_ in peers)
+                    - on[t] - pulp.lpSum(peer[t] for peer, *_ in peers)
                 )
             else:
                 stopped = on[t - 1] - on[t]
@@ -2128,7 +2142,7 @@ class Optimizer:
         # One inequality is enough: the objective pays for starts, so the solver drives
         # them to zero wherever it can and never needs the other direction pinned.
         for t in self.time_steps:
-            self.problem += starts[t] >= (edge(t) - peers_before(t) if peers else edge(t))
+            self.problem += starts[t] >= (edge(t) - peers_before(t) if handing else edge(t))
         if not exact:
             return
         for t in self.time_steps:
@@ -2138,7 +2152,7 @@ class Optimizer:
                     self.problem += starts[0] == 0
             else:
                 self.problem += starts[t] <= 1 - on[t - 1]
-                for peer, _, _ in peers:
+                for peer, *_ in handing:
                     self.problem += starts[t] <= 1 - peer[t - 1]
 
     def _refine_power_curves(self, solver, first_solve_s):
