@@ -526,6 +526,7 @@ class ManagedLoadManager:
             self._take_group_slots(item, taken)
             self._publish_standby(item, ctx)
 
+        self._watch_controllers(ctx_base.now)
         self.stats.cycles += 1
         self.stats.last_cycle = ctx_base.now.isoformat()
         return self.stats.cycles
@@ -761,6 +762,9 @@ class ManagedLoadManager:
         adopted = 0
         unanswered = []
         max_age = self._schedule_max_age()
+        # First: whether a controller stopped a released run decides how the gate
+        # below, and the solver's next record, see that machine.
+        self._watch_controllers(now)
         idle_partner = self._group_slots_left_idle(schedules, anchor, now)
         # Read before any gate in this pass is settled, so the order the loads are
         # evaluated in cannot decide whether a hand-over overlaps.
@@ -860,6 +864,65 @@ class ManagedLoadManager:
             for item in members:
                 idle[item.id] = any(other != item.id for other in unusable)
         return idle
+
+    def _watch_controllers(self, now):
+        """
+        Look at the power meter of every load that watches its controller.
+
+        Read fresh rather than from the cycle's context: the optimizer answers every
+        two to three minutes and the cycle's readings can be five minutes old, which
+        is the whole time a stop takes to show. A group partner that is released or
+        drawing power has the compressor - the meter of this load reading nothing then
+        is the hand-over, not a stop.
+        """
+        for item in self.instances:
+            if not (item.enabled and item.detect_controller_stop and item.gate):
+                continue
+            power = self._fresh_power(item)
+            partner_busy = False
+            if item.exclusive_group:
+                for other in self.instances:
+                    if (other is item or not other.enabled
+                            or other.exclusive_group != item.exclusive_group):
+                        continue
+                    if other.gate is not None and other.gate.released:
+                        partner_busy = True
+                        break
+                    other_power = self._fresh_power(other)
+                    if other_power is not None and other_power > self._idle_w(other):
+                        partner_busy = True
+                        break
+            temps = {}
+            for key, field_name in (("flow_c", "flow_temp_sensor"),
+                                    ("flow_target_c", "flow_target_sensor"),
+                                    ("return_c", "return_temp_sensor")):
+                sensor = str(item.config.get(field_name, "") or "").strip()
+                if sensor:
+                    value = self._read_float(sensor)
+                    if value is not None:
+                        temps[key] = value
+            item.controller_watch.observe(
+                now, item.gate.released, item.gate.released_since, power,
+                self._idle_w(item), partner_busy=partner_busy, temps=temps,
+            )
+
+    def _fresh_power(self, item):
+        """The load's power meter right now, None when there is none or no reading."""
+        sensor = str(item.config.get("power_sensor", "") or "").strip()
+        return self._read_float(sensor) if sensor else None
+
+    def _read_float(self, sensor):
+        try:
+            value = self.sources.read_sensor(sensor)
+        except Exception:  # pylint: disable=broad-except
+            logger.debug("[LOADS] could not read %s", sensor, exc_info=True)
+            return None
+        return self._reading_as_float(value, None)
+
+    @staticmethod
+    def _idle_w(item):
+        model = getattr(item, "model", None)
+        return max(float(getattr(model, "standby_threshold_w", 0) or 0), IDLE_POWER_W)
 
     def _group_partner_taking_over(self, schedules, anchor, now):
         """
@@ -1159,6 +1222,16 @@ class ManagedLoadManager:
             "price_eur_per_wh": getattr(demand, "plan_price_eur_per_wh", None)
             if demand else None,
         }
+        if getattr(item, "detect_controller_stop", False):
+            # What the machine was doing when this was decided: whether its controller
+            # had stopped the run, and the flow, its target and the return then.
+            watch = item.controller_watch.status()
+            record["controller"] = {
+                key: watch.get(key) for key in (
+                    "stopped", "stopped_since", "cause", "power_w",
+                    "flow_c", "flow_target_c", "return_c",
+                )
+            }
         try:
             self.store.record_decision(item.id, ctx.now, record)
         except Exception:  # pylint: disable=broad-except

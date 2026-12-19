@@ -79,7 +79,7 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
    - Live 16.12. (Plan WW 14:45 → Heizen 15:30) und 17.12. (Plan WW 05:15 bzw. 08:30 →
      Heizen direkt danach): je zwei Verdichterstarts, wo einer reicht. Aus ist das LP
      unverändert wie curve.32.
-13. curve.34 (nur Heiztest): Übergabe Heizen → Warmwasser ohne Lücke
+13. curve.34 (nur Heiztest): Übergabe Heizen → Warmwasser ohne Lücke, Regler-Stopps erkennen
    - Läuft eine Last der Verdichtergruppe und ist der Partner geplant, jetzt (oder in der
      Viertelstunde, die gleich beginnt) zu übernehmen, aber noch nicht freigegeben, bleibt
      die laufende Last freigegeben („running on - handing over to the group partner“),
@@ -91,7 +91,26 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
      Heizung wurde 22:29:59 gesperrt, das Warmwasser erst mit der nächsten Antwort um
      22:33:03 freigegeben; der Bosch stoppte 22:30:48 und startete 22:36 neu fürs
      Warmwasser – ein Start, den kein Plan enthielt.
-   - Tests: `tests/test_group_handover_hold.py` (7, u. a. der Abend des 18.12.).
+   - Regler-Stopp erkennen (`detect_controller_stop`, Experte, Raumheizung/Speicher):
+     Liest der Leistungszähler einer freigegebenen Last bei zwei Blicken ≥ 2,5 min
+     auseinander nichts (≤ max(Standby-Schwelle, 50 W)), ohne dass der Gruppenpartner
+     den Verdichter hat, nach den ersten 10 min der Freigabe und nicht in den 35 min
+     nach einer Warmwasserladung, hat der WP-Regler gestoppt. Dann gilt die Last für den
+     Optimierer als aus: Weiterlaufen kostet einen Start, die Mindestlaufzeit hält die
+     Freigabe nicht mehr. Der nächste Plan wägt Neustart gegen Pause ab; eine Pause
+     sperrt die Freigabe, der Regler startet dann nicht von selbst neu. Abtauen zieht
+     Leistung und ist kein Stopp. Startet nie etwas.
+   - Vorlauf, Vorlauf-Soll und Rücklauf (`flow_temp_sensor`, `flow_target_sensor`,
+     `return_temp_sensor`, optional): mit jedem Stopp im Log
+     („the controller stopped the compressor while released (flow above target; …)“),
+     in jeder Journalzeile unter `controller` und in der Lastansicht unter
+     `controller_watch` (letzte Stopps mit Ursache). Ursache „flow above target“, wenn
+     der Vorlauf beim Stopp ≥ 1 K über Soll lag.
+   - Live 18.12.: Plan 0–0,5 kW (Raum 22 °C), Vorlauf 31,9 °C bei Soll 28, Rücklauf
+     28,8 °C, drei Stopps 18:34/20:01/21:24 mit Neustart nach 40–60 min – der Optimierer
+     sah die ganze Zeit eine laufende WP und wog nie eine Pause ab.
+   - Tests: `tests/test_group_handover_hold.py` (7, u. a. der Abend des 18.12.),
+     `tests/test_controller_watch.py` (12).
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh
