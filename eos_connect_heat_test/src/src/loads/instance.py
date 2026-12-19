@@ -59,6 +59,13 @@ REASON_PV_BOOST = "pv boost - heating past target on surplus"
 # A running load kept on through a slot its exclusive group gave to a partner that
 # cannot use it right now (see `_gate_on`).
 REASON_GROUP_HOLD = "running on - the group partner planned here has no demand"
+# A running load kept on until the group partner planned to take the compressor over
+# has actually been released (see `_gate_on`).
+REASON_GROUP_HANDOVER = "running on - handing over to the group partner"
+# The longest a hand-over hold keeps a load on past its own plan. A partner that is
+# planned and has demand is released on the next optimizer answer, two to three
+# minutes later; this only bounds a partner whose release never comes.
+HANDOVER_HOLD_MAX_SECONDS = 600
 
 
 def _as_ct_per_kwh(eur_per_wh):
@@ -176,6 +183,12 @@ class ManagedLoad:
         # Set by the manager for one gate decision: the running slot belongs to a
         # partner in this load's exclusive group that has no demand right now.
         self.group_slot_idle = False
+        # Set by the manager for one gate decision: a partner in this load's exclusive
+        # group is planned to take the compressor over now (or in the slot that starts
+        # in a moment) and has not been released yet - see `_gate_on`.
+        self.group_handover_pending = False
+        # When the current hand-over hold began, to bound it (HANDOVER_HOLD_MAX_SECONDS).
+        self.handover_hold_since = None
         # Whether the reported price was measured against a run without this load, or
         # is only the tariff of the hours it occupies.
         self.last_cost_is_measured = False
@@ -612,6 +625,35 @@ class ManagedLoad:
         )
         if group_hold:
             planned_now = True
+        # A shared compressor handed to a partner has to change hands in one step: the
+        # partner's release only comes with the next optimizer answer once its slot has
+        # begun, and a heat pump told to stop in between stops the compressor and
+        # starts it again for the partner. 18.12.: the quarter-hour run ended at
+        # 22:29:59 with hot water planned from 22:30 - the heating was blocked at
+        # 22:29:59, the tank released at 22:33:03, the Bosch had stopped at 22:30:48
+        # and started again at 22:36 for the charge. So a load already running keeps
+        # running until the partner planned to take over has been released, and is
+        # stopped by the decision after that - one answer of overlap, which the
+        # machine bridges by switching over with the compressor running. Not for a
+        # load whose controller stops the compressor at the hand-over anyway
+        # (`stops_on_handover`): holding it buys nothing. Bounded by
+        # HANDOVER_HOLD_MAX_SECONDS; like the group hold it can stop a stop, never
+        # cause a start.
+        handover_hold = bool(
+            scheduled and not planned_now and active and self.gate.released
+            and self.group_handover_pending and not self.stops_on_handover
+        )
+        if handover_hold and ctx.now is not None:
+            if self.handover_hold_since is None:
+                self.handover_hold_since = ctx.now
+            elif (ctx.now - self.handover_hold_since).total_seconds() > (
+                HANDOVER_HOLD_MAX_SECONDS
+            ):
+                handover_hold = False
+        elif scheduled:
+            self.handover_hold_since = None
+        if handover_hold:
+            planned_now = True
         release = self.gate.evaluate(
             planned=planned_now,
             urgent=demand.urgent,
@@ -629,6 +671,10 @@ class ManagedLoad:
             REASON_PLANNED
         ):
             release["reason"] = REASON_GROUP_HOLD
+        elif handover_hold and release.get("released") and release.get("reason") == (
+            REASON_PLANNED
+        ):
+            release["reason"] = REASON_GROUP_HANDOVER
         release["next_release_start"] = self._next_release_start(plan, ctx)
         release["energy_needed_wh"] = round(demand.total_wh, 1)
         # What the gate was told, so the journal shows the verdict it acted on and not

@@ -762,6 +762,9 @@ class ManagedLoadManager:
         unanswered = []
         max_age = self._schedule_max_age()
         idle_partner = self._group_slots_left_idle(schedules, anchor, now)
+        # Read before any gate in this pass is settled, so the order the loads are
+        # evaluated in cannot decide whether a hand-over overlaps.
+        handing_over = self._group_partner_taking_over(schedules, anchor, now)
         for item in self.instances:
             if not item.enabled or not item.kind_is_contingent():
                 continue
@@ -789,12 +792,14 @@ class ManagedLoadManager:
                     0.0,
                 )
             item.group_slot_idle = bool(idle_partner.get(item.id))
+            item.group_handover_pending = bool(handing_over.get(item.id))
             try:
                 release = item.adopt_schedule(
                     schedule, ctx, cost=cost, planned_from=offered_at
                 )
             finally:
                 item.group_slot_idle = False
+                item.group_handover_pending = False
             if release is not None:
                 self._publish_release(item, release)
                 self._record_decision(item, ctx, release, origin=ORIGIN_OPTIMIZER)
@@ -855,6 +860,57 @@ class ManagedLoadManager:
             for item in members:
                 idle[item.id] = any(other != item.id for other in unusable)
         return idle
+
+    def _group_partner_taking_over(self, schedules, anchor, now):
+        """
+        Per load, whether a partner in its exclusive group is planned to take the
+        compressor over and has not been released yet.
+
+        "Planned" is the partner's own release rule: a real run in the running slot,
+        or in the slot that starts within the last seconds of this one - the
+        quarter-hour run finishes a second before the boundary, and the plan it hands
+        back already gives the next slot to the partner. Only a partner with demand
+        counts: one without it cannot take anything over, and the group hold
+        (`_group_slots_left_idle`) covers that case. See `ManagedLoad._gate_on`, which
+        only ever lets this keep a running load on.
+        """
+        pending = {}
+        groups = {}
+        for item in self.instances:
+            if (item.enabled and item.kind_is_contingent() and item.exclusive_group
+                    and item.last_demand is not None and item.gate is not None):
+                groups.setdefault(item.exclusive_group, []).append(item)
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            starting = set()
+            for item in members:
+                if item.gate.released:
+                    continue
+                schedule = schedules.get(item.id)
+                ctx = self._last_ctx_for.get(item.id)
+                if schedule is None or ctx is None:
+                    continue
+                ctx = self._at_now(ctx, now)
+                if anchor is not None:
+                    schedule = reanchor(
+                        schedule,
+                        slots_between(anchor, ctx.anchor, self.time_frame_base),
+                        0.0,
+                    )
+                plan = [max(0.0, float(value or 0.0)) for value in schedule]
+                demand = item.last_demand
+                if not ManagedLoad._active(demand, scheduled=True):
+                    continue
+                slot = ctx.current_slot
+                planned_now = 0 <= slot < len(plan) and plan[slot] >= (
+                    ManagedLoad._run_threshold_wh(demand, ctx)
+                )
+                if planned_now or ManagedLoad._carries_into_next_slot(demand, ctx, plan):
+                    starting.add(item.id)
+            for item in members:
+                pending[item.id] = any(other != item.id for other in starting)
+        return pending
 
     def _fresh_context(self, item, ctx_base):
         """

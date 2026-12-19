@@ -79,6 +79,19 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
    - Live 16.12. (Plan WW 14:45 → Heizen 15:30) und 17.12. (Plan WW 05:15 bzw. 08:30 →
      Heizen direkt danach): je zwei Verdichterstarts, wo einer reicht. Aus ist das LP
      unverändert wie curve.32.
+13. curve.34 (nur Heiztest): Übergabe Heizen → Warmwasser ohne Lücke
+   - Läuft eine Last der Verdichtergruppe und ist der Partner geplant, jetzt (oder in der
+     Viertelstunde, die gleich beginnt) zu übernehmen, aber noch nicht freigegeben, bleibt
+     die laufende Last freigegeben („running on - handing over to the group partner“),
+     bis der Partner frei ist; gesperrt wird sie mit der Entscheidung danach. Eine
+     Antwort (~3 min) lang sind beide frei – die WP schaltet mit laufendem Verdichter um.
+     Nicht nach einer Last mit `stops_on_handover` (der Regler stoppt dort ohnehin),
+     höchstens 10 min, startet nie etwas.
+   - Live 18.12.: Der Viertelstunden-Lauf endete 22:29:59 mit Warmwasser ab 22:30. Die
+     Heizung wurde 22:29:59 gesperrt, das Warmwasser erst mit der nächsten Antwort um
+     22:33:03 freigegeben; der Bosch stoppte 22:30:48 und startete 22:36 neu fürs
+     Warmwasser – ein Start, den kein Plan enthielt.
+   - Tests: `tests/test_group_handover_hold.py` (7, u. a. der Abend des 18.12.).
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh
