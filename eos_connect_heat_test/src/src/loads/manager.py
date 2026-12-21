@@ -30,6 +30,7 @@ from .contribution import (
     KIND_PROFILE, SOURCE_API, SOURCE_INTERNAL, SOURCE_PULL,
     LoadContribution, LoadContributionRegistry, ttl_from_minutes,
 )
+from .controller_watch import compressor_state
 from .injection import InjectionError, parse_push, profile_from_entries
 from .instance import ManagedLoad
 from .models.base import DemandContext
@@ -892,7 +893,11 @@ class ManagedLoadManager:
                     if other_power is not None and other_power > self._idle_w(other):
                         partner_busy = True
                         break
+            # The machine's own sensors: one that cannot be read means the bus to the
+            # heat pump is out, and the power meter (often a template on that bus)
+            # cannot be trusted to read 0 W for a stop then (21.12.: 4 and 11 min).
             temps = {}
+            unseen = []
             for key, field_name in (("flow_c", "flow_temp_sensor"),
                                     ("flow_target_c", "flow_target_sensor"),
                                     ("return_c", "return_temp_sensor")):
@@ -901,9 +906,18 @@ class ManagedLoadManager:
                     value = self._read_float(sensor)
                     if value is not None:
                         temps[key] = value
+                    else:
+                        unseen.append(sensor)
+            compressor_on = None
+            sensor = str(item.config.get("compressor_sensor", "") or "").strip()
+            if sensor:
+                compressor_on = compressor_state(self._read_raw(sensor))
+                if compressor_on is None:
+                    unseen.append(sensor)
             item.controller_watch.observe(
                 now, item.gate.released, item.gate.released_since, power,
                 self._idle_w(item), partner_busy=partner_busy, temps=temps,
+                unseen=unseen, compressor_on=compressor_on,
             )
 
     def _fresh_power(self, item):
@@ -911,13 +925,15 @@ class ManagedLoadManager:
         sensor = str(item.config.get("power_sensor", "") or "").strip()
         return self._read_float(sensor) if sensor else None
 
-    def _read_float(self, sensor):
+    def _read_raw(self, sensor):
         try:
-            value = self.sources.read_sensor(sensor)
+            return self.sources.read_sensor(sensor)
         except Exception:  # pylint: disable=broad-except
             logger.debug("[LOADS] could not read %s", sensor, exc_info=True)
             return None
-        return self._reading_as_float(value, None)
+
+    def _read_float(self, sensor):
+        return self._reading_as_float(self._read_raw(sensor), None)
 
     @staticmethod
     def _idle_w(item):
@@ -1229,7 +1245,7 @@ class ManagedLoadManager:
             record["controller"] = {
                 key: watch.get(key) for key in (
                     "stopped", "stopped_since", "cause", "power_w",
-                    "flow_c", "flow_target_c", "return_c",
+                    "flow_c", "flow_target_c", "return_c", "compressor_on", "unseen",
                 )
             }
         try:

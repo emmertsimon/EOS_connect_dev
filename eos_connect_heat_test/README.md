@@ -111,6 +111,24 @@ vorbereiteten Themen-PRs obendrauf, so wie sie zu ohAnd gehen sollen:
      sah die ganze Zeit eine laufende WP und wog nie eine Pause ab.
    - Tests: `tests/test_group_handover_hold.py` (7, u. a. der Abend des 18.12.),
      `tests/test_controller_watch.py` (12).
+14. curve.35 (nur Heiztest): ein Busausfall ist kein Regler-Stopp
+   - Live 21.12.: Der EMS-Bus fiel 10:05–10:09 und 10:17–10:28 aus. Der Leistungszähler
+     (ein Template auf dem Bus) las die ganze Zeit 0 W, der Verdichter lief mit ~1 kW
+     weiter. Erkannt wurden zwei „Stopps“ (10:06, 10:18; Vorlauf, Soll und Rücklauf
+     unlesbar), EOS plante ab stehender WP, sperrte um 10:24 und stoppte damit einen
+     Lauf, der bis 13 Uhr geplant war.
+   - Jetzt zählt ein Blick nur, wenn die Maschine lesbar ist: Kann einer der
+     eingetragenen Fühler (Vorlauf, Vorlauf-Soll, Rücklauf, neu `compressor_sensor`)
+     nicht gelesen werden, sagt der Blick nichts, und die Bestätigung beginnt von vorn –
+     ein Stopp braucht zwei lesbare Blicke in Folge. Log einmal pro Ausfall:
+     „controller data unreadable (…) - no stop is judged until it is back“ /
+     „controller data readable again“.
+   - `compressor_sensor` (optional, Experte, z. B. `binary_sensor.boiler_hpcompon`):
+     „on“ heißt läuft, egal was der Zähler liest (beendet auch einen erkannten Stopp);
+     „off“ überlässt es dem Zähler; unlesbar = Blick zählt nicht.
+   - Journal (`controller`) und Lastansicht (`controller_watch`) zeigen zusätzlich
+     `compressor_on` und `unseen` (die gerade unlesbaren Fühler).
+   - Tests: `tests/test_controller_watch.py` (+8, u. a. die zwei Ausfälle des 21.12.).
 
 A. Ladegrenze an Home Assistant · B. Ladekurve aus Stützpunkten, genau geplant ·
 C. Akkuverschleiß pro kWh

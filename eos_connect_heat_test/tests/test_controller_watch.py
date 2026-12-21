@@ -324,3 +324,142 @@ def test_the_rest_after_hot_water_is_no_stop():
     assert watch.observe(later + timedelta(minutes=3), True, since, 0.0, 50.0) == (
         EVENT_STOPPED
     )
+
+
+# --- curve.35: a bus outage is no stop -----------------------------------------------
+
+
+def outage(readings, *sensors):
+    """21.12.: the EMS bus drops out - its sensors unavailable, the meter template 0 W."""
+    readings["sensor.heat_power"] = 0.0
+    for sensor in sensors or ("sensor.flow", "sensor.flow_target", "sensor.return"):
+        readings[sensor] = "unavailable"
+
+
+def bus_back(readings, power=1045.0):
+    readings.update({
+        "sensor.heat_power": power, "sensor.flow": 30.2,
+        "sensor.flow_target": 29.0, "sensor.return": 26.4,
+    })
+
+
+def test_a_bus_outage_is_no_stop():
+    """21.12. 10:05:37-10:09:42 and 10:17:18-10:28:42: the compressor ran on at 1 kW."""
+    clock = Clock(at(17, 0))
+    manager, readings = evening_run(clock)
+    outage(readings)
+    for minute in (36, 39, 42, 45, 48):        # 11 minutes of looks, all blind
+        clock.now = at(18, minute)
+        manager.adopt_schedules(EVENING)
+        assert heating(manager).controller_stopped() is False
+    status = heating(manager).controller_watch.status()
+    assert set(status["unseen"]) == {"sensor.flow", "sensor.flow_target", "sensor.return"}
+    record = {r["id"]: r for r in manager.schedulable()}["wp_heizen"]
+    assert record["already_running"] is True
+    bus_back(readings)
+    clock.now = at(18, 51)
+    manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is False
+    assert heating(manager).controller_watch.status()["unseen"] == []
+    assert heating(manager).last_release["released"] is True
+
+
+def test_one_unreadable_sensor_is_enough_to_wait():
+    clock = Clock(at(17, 0))
+    manager, readings = evening_run(clock)
+    outage(readings, "sensor.return")
+    for minute in (36, 39, 42):
+        clock.now = at(18, minute)
+        manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is False
+
+
+def test_a_real_stop_needs_two_readable_looks_after_an_outage():
+    """An idle look before the outage and one after it do not make a stop together."""
+    clock = Clock(at(17, 0))
+    manager, readings = evening_run(clock)
+    readings["sensor.heat_power"] = 0.0
+    clock.now = at(18, 36)
+    manager.adopt_schedules(EVENING)               # readable, idle: the first look
+    outage(readings)
+    clock.now = at(18, 39)
+    manager.adopt_schedules(EVENING)               # blind: starts the count over
+    readings.update({"sensor.flow": 31.9, "sensor.flow_target": 28.0, "sensor.return": 28.8})
+    clock.now = at(18, 42)
+    manager.adopt_schedules(EVENING)               # readable, idle: first look again
+    assert heating(manager).controller_stopped() is False
+    clock.now = at(18, 45)
+    manager.adopt_schedules(EVENING)               # second readable idle look: a stop
+    load = heating(manager)
+    assert load.controller_stopped() is True
+    assert load.controller_watch.status()["stopped_since"] == at(18, 42).isoformat()
+    assert load.controller_watch.status()["cause"] == CAUSE_FLOW
+
+
+def test_an_outage_during_a_stop_keeps_it():
+    clock = Clock(at(17, 0))
+    manager, readings = evening_run(clock)
+    stop_at_18_34(manager, readings, clock)
+    outage(readings)
+    clock.now = at(18, 45)
+    manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is True
+
+
+def test_the_compressor_sensor_overrides_an_idle_meter():
+    clock = Clock(at(17, 0))
+    manager, readings = evening_run(
+        clock, heating=dict(HEATING, compressor_sensor="binary_sensor.compressor")
+    )
+    readings["binary_sensor.compressor"] = "on"
+    readings["sensor.heat_power"] = 0.0             # a meter that fell to 0 W
+    for minute in (36, 39, 42):
+        clock.now = at(18, minute)
+        manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is False
+    assert heating(manager).controller_watch.status()["compressor_on"] is True
+    readings["binary_sensor.compressor"] = "unavailable"
+    for minute in (45, 48):
+        clock.now = at(18, minute)
+        manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is False
+    assert heating(manager).controller_watch.status()["unseen"] == ["binary_sensor.compressor"]
+    readings["binary_sensor.compressor"] = "off"
+    for minute in (51, 54):
+        clock.now = at(18, minute)
+        manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is True
+
+
+def test_the_compressor_coming_on_ends_a_stop():
+    clock = Clock(at(17, 0))
+    manager, readings = evening_run(
+        clock, heating=dict(HEATING, compressor_sensor="binary_sensor.compressor")
+    )
+    readings["binary_sensor.compressor"] = "off"
+    stop_at_18_34(manager, readings, clock)
+    assert heating(manager).controller_stopped() is True
+    readings["binary_sensor.compressor"] = "on"
+    clock.now = at(18, 42)
+    manager.adopt_schedules(EVENING)
+    assert heating(manager).controller_stopped() is False
+
+
+def test_the_outage_is_journaled():
+    clock = Clock(at(17, 0))
+    journal = Journal()
+    manager, readings = evening_run(clock, journal=journal)
+    outage(readings)
+    clock.now = at(18, 36)
+    manager.adopt_schedules(EVENING)
+    rows = [r for (load, _, r) in journal.decisions if load == "wp_heizen"]
+    assert rows[-1]["controller"]["stopped"] is False
+    assert "sensor.flow" in rows[-1]["controller"]["unseen"]
+
+
+def test_watch_states():
+    from src.loads.controller_watch import compressor_state
+    assert compressor_state("on") is True and compressor_state("ON ") is True
+    assert compressor_state("off") is False and compressor_state(False) is False
+    for raw in (None, "unavailable", "unknown", ""):
+        assert compressor_state(raw) is None

@@ -24,6 +24,15 @@ itself. Nothing is ever started by this. Defrosting draws power and is no stop.
 
 The flow, its target and the return are recorded with each stop where sensors are
 configured, so the journal says *why* the machine stopped.
+
+A look only counts when the machine can be seen (curve.35). Live on 21.12.: the EMS bus
+dropped out for 4 and 11 minutes, the power meter - a template on the bus - read 0 W
+the whole time while the compressor ran on at 1 kW, and two "stops" were noticed
+(10:06, 10:18; flow, target and return all unreadable). EOS planned from a stopped
+machine, blocked at 10:24 and so stopped a run planned to go on until 13:00. Now a
+look where any configured flow, target, return or compressor sensor cannot be read
+says nothing - a stop needs two looks in a row with the machine readable - and a
+compressor sensor reading "on" means running whatever the meter says.
 """
 
 import logging
@@ -46,6 +55,11 @@ FLOW_OVERSHOOT_K = 1.0
 #: How many stops are kept for the status, newest last.
 KEEP_STOPS = 20
 
+#: Compressor sensor states, lower case. Anything else (unavailable, unknown, no
+#: reading) is no reading.
+COMPRESSOR_ON_STATES = frozenset({"on", "true", "1", "yes", "running", "heating"})
+COMPRESSOR_OFF_STATES = frozenset({"off", "false", "0", "no", "idle", "standby"})
+
 CAUSE_FLOW = "flow above target"
 CAUSE_UNKNOWN = "unknown"
 
@@ -55,6 +69,20 @@ EVENT_RESUMED = "resumed"
 
 def _rounded(value, digits=1):
     return round(float(value), digits) if value is not None else None
+
+
+def compressor_state(raw):
+    """True (running), False (stopped) or None (no reading) from a sensor state."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in COMPRESSOR_ON_STATES:
+        return True
+    if text in COMPRESSOR_OFF_STATES:
+        return False
+    return None
 
 
 class ControllerWatch:
@@ -71,6 +99,9 @@ class ControllerWatch:
         self.at_stop = {}
         self.stops = []
         self._partner_busy_at = None
+        #: The sensors that could not be read on the last look (the machine unseen).
+        self.unseen = []
+        self.compressor_on = None
 
     def reset(self):
         """Forget a stop: the release ended or a partner took the compressor."""
@@ -82,15 +113,29 @@ class ControllerWatch:
 
     # pylint: disable=too-many-arguments
     def observe(self, now, released, released_since, power_w, idle_w,
-                partner_busy=False, temps=None):
+                partner_busy=False, temps=None, unseen=None, compressor_on=None):
         """
         One look at the meter. Returns EVENT_STOPPED, EVENT_RESUMED or None.
 
         *released_since* None (a run taken over at startup or from the journal) counts
         as a release that is old enough. *power_w* None is no reading and changes
         nothing. *temps* holds ``flow_c``, ``flow_target_c`` and ``return_c`` where known.
+        *unseen* names the configured machine sensors that could not be read on this
+        look: an idle meter then says nothing (a bus outage, not a stop) and the
+        confirmation starts over. *compressor_on* True is a running machine whatever
+        the meter reads; False or None leave it to the meter.
         """
         self.last_temps = dict(temps or {})
+        self.compressor_on = compressor_on
+        unseen = list(unseen or [])
+        if unseen and not self.unseen:
+            logger.info(
+                "[LOADS] '%s': controller data unreadable (%s) - no stop is judged "
+                "until it is back", self.id, ", ".join(unseen),
+            )
+        elif self.unseen and not unseen:
+            logger.info("[LOADS] '%s': controller data readable again", self.id)
+        self.unseen = unseen
         if power_w is not None:
             self.last_power_w = float(power_w)
         if partner_busy:
@@ -98,15 +143,20 @@ class ControllerWatch:
         if not released or partner_busy:
             self.reset()
             return None
-        if power_w is None:
+        running = compressor_on is True or (power_w is not None and power_w > idle_w)
+        if not running and (unseen or power_w is None):
+            # Nothing seen is nothing learned: neither a stop nor its end. Two looks
+            # in a row with the machine readable are needed for a stop.
+            self._idle_since = None
             return None
-        if power_w > idle_w:
+        if running:
             self._idle_since = None
             if self.stopped:
                 minutes = (now - self.stopped_since).total_seconds() / 60.0
                 logger.info(
                     "[LOADS] '%s': compressor running again after %.0f minutes "
-                    "(%.0f W)", self.id, minutes, power_w,
+                    "(%.0f W%s)", self.id, minutes, power_w or 0.0,
+                    ", compressor on" if compressor_on else "",
                 )
                 self.reset()
                 return EVENT_RESUMED
@@ -163,6 +213,8 @@ class ControllerWatch:
             "cause": self.cause,
             "power_w": _rounded(self.last_power_w, 0),
             **{key: _rounded(value) for key, value in self.last_temps.items()},
+            "compressor_on": self.compressor_on,
+            "unseen": list(self.unseen),
             "at_stop": {key: _rounded(value) for key, value in self.at_stop.items()},
             "recent_stops": list(self.stops[-5:]),
         }
