@@ -159,6 +159,7 @@ class OptimizationInterface:
                 plan_stability_scope=config.get(
                     "local_evopt_plan_stability_scope", "managed_loads"
                 ),
+                battery_wear_ct_kwh=config.get("local_evopt_battery_wear_ct_kwh", 0.0),
             )
             self.backend_type = "local_evopt"
             logger.info(

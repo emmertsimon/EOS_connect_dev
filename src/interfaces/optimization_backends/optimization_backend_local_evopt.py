@@ -121,6 +121,8 @@ class LocalEVOptBackend(EVOptBackend):
         max_grid_charge_w:        Power in Watts the batteries can draw from the grid -
                                   inverter.max_grid_charge_rate (None or 0 = no limit
                                   beyond the battery's own).
+        battery_wear_ct_kwh:      What a kWh charged costs the battery in wear, in ct
+                                  (0 = off).
     """
 
     def __init__(
@@ -139,6 +141,7 @@ class LocalEVOptBackend(EVOptBackend):
         plan_stability_weight=plan_stability.DEFAULT_WEIGHT,
         plan_stability_scope=plan_stability.SCOPE_MANAGED_LOADS,
         fine_horizon_hours=FINE_HORIZON_HOURS,
+        battery_wear_ct_kwh=0.0,
     ):
         # base_url is not used in-process; pass a placeholder so parent __init__ is happy
         super().__init__(
@@ -168,6 +171,8 @@ class LocalEVOptBackend(EVOptBackend):
         self.plan_stability_weight = plan_stability_weight
         self.plan_stability_scope = plan_stability_scope
         self.plan_memory = plan_stability.PlanMemory(time_frame_base)
+        # Hot-reloadable too.
+        self.battery_wear_ct_kwh = battery_wear_ct_kwh
         # Hours planned slot by slot before the horizon turns hourly; see HorizonGrid.
         self.fine_horizon_hours = fine_horizon_hours
         # The grid of the optimization in progress, for lining up the previous plan.
@@ -650,6 +655,8 @@ class LocalEVOptBackend(EVOptBackend):
                 c_priority=int(bat_data.get("c_priority", 0)),
                 s_reserve=s_reserve_wh,
                 c_max_series=c_max_series,
+                # ct/kWh -> EUR/Wh, the unit of the price series.
+                p_wear=max(0.0, float(self.battery_wear_ct_kwh or 0.0)) / 100_000.0,
             ))
 
         ts_data = evopt_request.get("time_series", {})

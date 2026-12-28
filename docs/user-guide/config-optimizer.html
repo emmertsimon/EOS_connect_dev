@@ -164,6 +164,23 @@
 
                     <div data-schema-section="eos" data-schema-anchor="local-evopt"></div>
 
+                    <h3 id="battery-wear">Battery wear</h3>
+                    <p>The optimizer knows what a trip through the battery loses, but not that every
+                        cycle uses up a little of the battery. With a dynamic tariff it therefore
+                        charges for any price difference that beats the losses: at 35&nbsp;ct to cover
+                        hours at 40&nbsp;ct, for a few cents. The same goes for
+                        <a href="#grid-permissions">selling from the battery</a>.</p>
+                    <p><code>eos.local_evopt_battery_wear_ct_kwh</code> puts a price on every kWh
+                        charged, from the grid or from PV. Buying low to use or sell high then has to pay
+                        for the losses <em>and</em> the wear. Storing PV for the evening usually still
+                        does, by far. Energy that is already in the battery has its wear behind it and is
+                        free to use. <code>0</code>, the default, switches it off.</p>
+                    <p>For a starting point, divide the price of the battery by the energy it can take in
+                        over its life, capacity &times; cycles: 6000&nbsp;&euro; for 10&nbsp;kWh and 6000
+                        cycles is 10&nbsp;ct. If you expect age to end its life before the cycles do, take
+                        less. The cost EOS Connect shows for managed loads includes the wear.</p>
+                    <div data-schema-section="eos" data-schema-anchor="battery-wear"></div>
+
                     <h3 id="plan-stability">Plan stability</h3>
                     <p>The optimizer starts from scratch every cycle and does not remember what it
                         decided fifteen minutes ago. Where two plans cost almost the same &mdash; a

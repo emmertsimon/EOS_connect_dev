@@ -59,6 +59,7 @@ Supported fields (Local EVopt strategies):
 - ``eos.local_evopt_terminal_soc_value``
 - ``eos.local_evopt_plan_stability_scope``
 - ``eos.local_evopt_plan_stability_weight``
+- ``eos.local_evopt_battery_wear_ct_kwh``
 
 Supported fields (Load profiles):
 - ``load.profiles``  (also triggers an immediate run)
@@ -168,6 +169,7 @@ _LOCAL_EVOPT_FIELD_MAP = {
     "eos.local_evopt_terminal_soc_value": ("terminal_soc_value", str),
     "eos.local_evopt_plan_stability_scope": ("plan_stability_scope", str),
     "eos.local_evopt_plan_stability_weight": ("plan_stability_weight", float),
+    "eos.local_evopt_battery_wear_ct_kwh": ("battery_wear_ct_kwh", float),
 }
 
 # Map of external (HTTP) evopt keys to (backend_attr_name, coerce_fn)

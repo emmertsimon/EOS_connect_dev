@@ -40,6 +40,7 @@
         "eos": "Optimizer",
         "optimizer-choice": "Choosing an Optimizer",
         "local-evopt": "Built-in Optimizer",
+        "battery-wear": "Battery Wear",
         "time-slot-config": "Planning Resolution",
         "dyn-override": "Dynamic PV Override",
         "grid-permissions": "Charging From and Discharging Into the Grid",

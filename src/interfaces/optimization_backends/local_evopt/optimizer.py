@@ -47,6 +47,7 @@ Modifications made for EOS_connect integration (adapted from main branch, ~2025-
 - Added ManagedLoadConfig and the variables, constraints and objective term that let
   the solver *place* a contingent load (pool heat pump, sauna, hot-water tank) rather
   than being handed it as fixed demand, so the battery and the load are decided together
+- Added p_wear to BatteryConfig: a cost per Wh charged for the battery's wear
 """
 
 import logging
@@ -246,6 +247,10 @@ class BatteryConfig:
     # Charge power limit per slot in W (EOS_connect extension). Carries the charging
     # curve into the plan; None = c_max in every slot. Values above c_max are clipped.
     c_max_series: Optional[List[float]] = None
+    # Wear per Wh charged, in currency/Wh (EOS_connect extension). Without it the model
+    # cycles the battery for any price difference that beats the round-trip loss, however
+    # small.
+    p_wear: float = 0.0
 
     def __post_init__(self):
         if self.s_capacity is None:
@@ -984,6 +989,12 @@ class Optimizer:
         for i, bat in enumerate(self.batteries):
             objective += (self.variables['s'][i][-1] - bat.s_initial) * bat.p_a
 
+        # Battery wear [currency unit]. On the charge, whatever its source: that is where
+        # a cycle is decided. Energy already in the battery has its wear behind it.
+        for i, bat in enumerate(self.batteries):
+            if bat.p_wear > 0:
+                objective -= bat.p_wear * pulp.lpSum(self.variables['c'][i])
+
         # Demand rate charge
         if self.is_grid_demand_rate_active:
             objective += -self.grid.prc_p_exc_imp * self.variables['p_max_imp_exc']
@@ -1536,13 +1547,14 @@ class Optimizer:
         """
         What a Wh of PV boost is worth: half way from the best feed-in tariff ahead to
         what the battery makes of the same Wh - its terminal value after the charging
-        loss. Above exporting, so surplus goes into the tank rather than the grid; below
-        the battery, so the battery fills first. Never above the load's own value.
+        loss and the wear. Above exporting, so surplus goes into the tank rather than the
+        grid; below the battery, so the battery fills first. Never above the load's own
+        value.
         """
         feed_in = max([float(p) for p in (self.time_series.p_E or [])] + [0.0])
         if self.batteries:
             battery = max(
-                float(bat.p_a or 0.0) * self.eta_c for bat in self.batteries
+                float(bat.p_a or 0.0) * self.eta_c - bat.p_wear for bat in self.batteries
             )
         else:
             battery = 0.0
@@ -2326,6 +2338,9 @@ class Optimizer:
                 (pulp.value(self.variables['s'][i][self.T - 1]) or 0.0)
                 - bat.s_initial
             ) * bat.p_a
+            clean_objective -= bat.p_wear * sum(
+                pulp.value(var) or 0.0 for var in self.variables['c'][i]
+            )
         # A start's wear is a real cost of the plan, not a strategy nudge, so it is
         # reported; its loss is already in the grid and battery terms above. The
         # tie-breaking start cost is neither and stays out.

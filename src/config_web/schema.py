@@ -1092,6 +1092,21 @@ _ALL_FIELDS: list[FieldDef] = [
         hot_reload=True,
     ),
     FieldDef(
+        key="eos.local_evopt_battery_wear_ct_kwh",
+        field_type="float",
+        default=0.0,
+        section="eos",
+        level="standard",
+        description="What a kWh charged costs the battery in wear, in ct (0 = off). The "
+        "plan then charges only where the price difference pays for the losses and the "
+        "wear",
+        help_url="config-optimizer.html#battery-wear",
+        validation={"min": 0, "max": 100},
+        depends_on={"eos.source": "local_evopt"},
+        display_group="Local Optimizer",
+        hot_reload=True,
+    ),
+    FieldDef(
         key="eos.local_evopt_max_grid_import_w",
         field_type="int",
         default=0,

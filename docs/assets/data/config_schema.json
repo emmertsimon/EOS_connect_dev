@@ -816,6 +816,25 @@
       "display_group": "Local Optimizer"
     },
     {
+      "key": "eos.local_evopt_battery_wear_ct_kwh",
+      "type": "float",
+      "default": 0.0,
+      "section": "eos",
+      "level": "standard",
+      "description": "What a kWh charged costs the battery in wear, in ct (0 = off). The plan then charges only where the price difference pays for the losses and the wear",
+      "labels": [],
+      "help_url": "config-optimizer.html#battery-wear",
+      "validation": {
+        "min": 0,
+        "max": 100
+      },
+      "depends_on": {
+        "eos.source": "local_evopt"
+      },
+      "hot_reload": true,
+      "display_group": "Local Optimizer"
+    },
+    {
       "key": "eos.local_evopt_max_grid_import_w",
       "type": "int",
       "default": 0,
