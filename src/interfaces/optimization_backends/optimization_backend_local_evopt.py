@@ -507,8 +507,11 @@ class LocalEVOptBackend(EVOptBackend):
             return build_and_solve(None, budget_s)
 
         # Run 1: the curve's limit at the current SOC for the first slot - the same
-        # value the control loop applies right now - and below the curve's knee after.
-        caps = [charge_power_limit(initial_soc)] + [charge_power_limit(0.0)] * (n_slots - 1)
+        # value the control loop applies right now - and the curve's maximum after. Not
+        # its value at 0 %: the limits only ever come down from here, and a curve that
+        # starts low would hold the whole plan at what an empty battery takes.
+        top = max(charge_power_limit(soc) for soc in range(101))
+        caps = [charge_power_limit(initial_soc)] + [top] * (n_slots - 1)
         result = build_and_solve(
             caps, None if budget_s is None else budget_s * FIRST_RUN_BUDGET_SHARE
         )

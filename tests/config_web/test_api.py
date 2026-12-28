@@ -1680,3 +1680,45 @@ class TestManagedLoadContent:
         )
         assert response.status_code == 422
         assert response.get_json()["errors"][0]["key"] == key
+
+
+class TestChargingCurvePoints:
+    """battery.charging_curve_points is parsed on save, not only at runtime."""
+
+    @staticmethod
+    def _save(client, points):
+        return client.put(
+            "/api/config/",
+            data=json.dumps({"battery.charging_curve_points": points}),
+            content_type="application/json",
+        )
+
+    @pytest.mark.parametrize("points", ["0:5000, 90:5000, 100:800", "90:100%, 100:15%", ""])
+    def test_a_good_curve_is_saved(self, client, points):
+        assert self._save(client, points).status_code == 200
+        assert client.store.get("battery.charging_curve_points") == points
+
+    def test_a_curve_that_does_not_parse_is_refused_with_the_reason(self, client):
+        response = self._save(client, "90:5000, 120:800")
+        assert response.status_code == 422
+        (error,) = response.get_json()["errors"]
+        assert error["key"] == "battery.charging_curve_points"
+        assert "between 0 and 100" in error["error"]
+        assert client.store.get("battery.charging_curve_points") in (None, "")
+
+    def test_an_import_skips_it_and_says_so(self, client):
+        """A file from elsewhere is checked like the settings page, value by value."""
+        response = client.post(
+            "/api/config/import",
+            data=json.dumps({
+                "battery.charging_curve_points": "0:6kW, 95:3",
+                "battery.capacity_wh": 9000,
+            }),
+            content_type="application/json",
+        )
+        result = response.get_json()
+        assert [entry["key"] for entry in result["invalid"]] == [
+            "battery.charging_curve_points"
+        ]
+        assert client.store.get("battery.capacity_wh") == 9000
+        assert client.store.get("battery.charging_curve_points") in (None, "")

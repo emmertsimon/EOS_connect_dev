@@ -38,11 +38,13 @@ except ImportError:  # imported as src.config_web (tests)
         ha_entity_connection,
     )
 try:  # running from src/ - src/ is on sys.path
+    from interfaces.charging_curve import validate_curve_text
     from interfaces.ha_services import service_calls_error
     from loads.actions import setpoint_steps_error
     from loads.modulation import validate_modulation_text
     from loads.power_curve import validate_power_curve_text
 except ImportError:  # imported as src.config_web (tests)
+    from ..interfaces.charging_curve import validate_curve_text
     from ..interfaces.ha_services import service_calls_error
     from ..loads.actions import setpoint_steps_error
     from ..loads.modulation import validate_modulation_text
@@ -585,7 +587,7 @@ def _classify_settings(data: dict) -> tuple[dict, list[dict], int]:
         if field_def is None:
             skipped += 1
             continue
-        err = _validate_single(field_def, value)
+        err = _validate_single(field_def, value) or _validate_content(field_def, value)
         if err:
             invalid.append({"key": key, "error": err})
             continue
@@ -1723,9 +1725,7 @@ def _validate_updates(data: dict) -> list[dict]:
         ):
             continue
 
-        err = _validate_single(field_def, value)
-        if not err and field_def.key in _CONTENT_VALIDATORS:
-            err = _CONTENT_VALIDATORS[field_def.key](value)
+        err = _validate_single(field_def, value) or _validate_content(field_def, value)
         if err:
             errors.append({"key": key, "error": err})
 
@@ -1736,6 +1736,7 @@ def _validate_updates(data: dict) -> list[dict]:
 # schema checks pass. Keyed by schema key; each takes the value and returns what is
 # wrong with it, or ''.
 _CONTENT_VALIDATORS = {
+    "battery.charging_curve_points": validate_curve_text,
     "managed_loads.power_curve": validate_power_curve_text,
     "managed_loads.modulation_cop": validate_modulation_text,
     "managed_loads.setpoint_steps": setpoint_steps_error,
@@ -1743,6 +1744,12 @@ _CONTENT_VALIDATORS = {
     "managed_loads.on_block": service_calls_error,
     "managed_loads.on_handback": service_calls_error,
 }
+
+
+def _validate_content(field_def, value) -> str:
+    """What is wrong with the content of *value*, or '' - see ``_CONTENT_VALIDATORS``."""
+    validator = _CONTENT_VALIDATORS.get(field_def.key)
+    return validator(value) if validator else ""
 
 
 def _is_empty(value) -> bool:

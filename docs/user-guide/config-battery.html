@@ -77,8 +77,9 @@
                     <h3 id="charging-curve">The charging curve</h3>
                     <p>With <code>battery.charging_curve_enabled</code> on, the charge power falls as the
                         battery fills: the full <code>battery.max_charge_power_w</code> up to 50&nbsp;% SOC,
-                        then less and less, down to 0.05&nbsp;C near full and never below 500&nbsp;W. A
-                        battery temperature sensor lowers it further in the cold and the heat.</p>
+                        then less and less, down to 0.05&nbsp;C near full and never below 500&nbsp;W &mdash;
+                        or along <a href="#charging-curve-points">your battery's own curve</a>. A battery
+                        temperature sensor lowers it further in the cold and the heat.</p>
                     <ul>
                         <li><strong>Real charging</strong> is always held to the curve, whatever the plan
                             asks for.</li>
@@ -90,6 +91,29 @@
                         <li><strong>Discharging</strong> is never limited by the curve. The planned
                             discharge limit is <code>battery.max_charge_power_w</code>.</li>
                     </ul>
+                    <h3 id="charging-curve-points">Your battery's own curve</h3>
+                    <p>Many home batteries hold full power far beyond 50&nbsp;% and then drop hard near
+                        full. Enter what yours does, from the datasheet or your own measurements, in
+                        <code>battery.charging_curve_points</code> as <code>SOC:power</code> pairs:</p>
+                    <pre><code>0:6000, 90:6000, 91:3200, 95:1000, 98:500</code></pre>
+                    <ul>
+                        <li><strong>Only the points where something changes</strong> are needed. Between two
+                            points the power follows a straight line; before the first and after the last it
+                            stays the same.</li>
+                        <li><strong>Power</strong> is in W, in kW (<code>95:1.5kW</code>) or in % of
+                            <code>battery.max_charge_power_w</code> (<code>90:100%, 100:15%</code>). More than
+                            that maximum is cut off, so the curve of a battery that takes more than your
+                            inverter can deliver may be entered as it is.</li>
+                        <li><strong>A hard step</strong> is two points half a percent apart
+                            (<code>90:6000, 90.5:3200</code>); each SOC may appear once.</li>
+                        <li><strong>With decimal commas</strong>, separate the points by semicolons
+                            (<code>92,5:4000; 100:500</code>).</li>
+                    </ul>
+                    <p>The points replace the built-in curve everywhere: in real charging, in the plan, and
+                        under the temperature limit. The 500&nbsp;W floor does not apply to them. The result is
+                        rounded to 50&nbsp;W, so less than 25&nbsp;W means no charging. Points that cannot be
+                        read are refused when you save, with the reason.</p>
+                    <div data-schema-section="battery" data-schema-anchor="charging-curve"></div>
                 </div>
 
                 <div class="content-section" data-level="standard">

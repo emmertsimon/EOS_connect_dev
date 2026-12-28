@@ -49,6 +49,7 @@
         "price-sources": "Price Sources",
         "energyforecast": "Smart Price Prediction",
         "battery": "Battery",
+        "charging-curve": "Charging Curve",
         "battery-price": "Battery Energy Pricing",
         "pv-forecast": "PV Installations",
         "pv-forecast-sources": "PV Source",
