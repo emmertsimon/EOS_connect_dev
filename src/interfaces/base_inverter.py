@@ -180,6 +180,28 @@ class BaseInverter(ABC):
         self.max_pv_charge_rate = rate_w
         return True
 
+    def set_charge_limit(self, power_w, full_power_w):
+        """Take the battery's current charge limit, for inverters with a setting for it.
+
+        Called on every control cycle, so an inverter that overrides this has to decide
+        itself which values are worth a command, and must not wait for the hardware. Most
+        need nothing here: they get their limit with the mode commands and
+        ``api_set_max_pv_charge_rate``.
+
+        Args:
+            power_w: What the battery may be charged with right now, in watts - the
+                charging curve and the battery temperature, and outside grid charging
+                the PV charge rate.
+            full_power_w: The battery's maximum charge power, in watts.
+        """
+
+    def release_charge_limit(self):
+        """Undo ``set_charge_limit`` before EOS Connect goes away.
+
+        A limit left behind would stay for good: a battery that was full when EOS Connect
+        stopped would charge with a few hundred watts, or not at all, from then on.
+        """
+
     def disconnect(self):
         """Session schließt sich selbst."""
         logger.info(f"[{self.inverter_type}] Session closed")

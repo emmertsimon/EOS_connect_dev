@@ -963,7 +963,10 @@ mosquitto_pub -h broker -t eos_connect/control/overall_state/set -m "-2"</code><
                         <code>homeassistant</code> and give it the three scripts or switches it should call:
                         <code>inverter.charge_from_grid</code>, <code>inverter.avoid_discharge</code> and
                         <code>inverter.discharge_allowed</code>. That covers inverters EOS Connect has no
-                        native driver for, as long as HA can already control them.</p>
+                        native driver for, as long as HA can already control them. Two more are optional:
+                        <a href="../user-guide/config-battery.html#force-discharge"><code>inverter.discharge_to_grid</code></a>
+                        and
+                        <a href="../user-guide/config-battery.html#charge-limit"><code>inverter.charge_limit</code></a>.</p>
                     <p><strong>As a dashboard</strong>, MQTT auto-discovery gives you the full entity set
                         described above with no configuration.</p>
 

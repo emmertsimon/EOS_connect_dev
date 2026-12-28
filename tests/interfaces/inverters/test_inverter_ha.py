@@ -7,6 +7,7 @@ sequence execution, mode switching, and BaseInverter compliance.
 Common interface compliance tests are inherited from BaseInverterTestSuite.
 """
 
+import threading
 from unittest.mock import patch, Mock
 import pytest
 import requests as req_lib
@@ -692,3 +693,63 @@ class TestDischargeToGrid:
         payloads = [call[1]["json"] for call in mock_post.call_args_list]
         assert payloads == [{"entity_id": "select.inverter_mode", "option": "Self Use"}]
         assert inverter.current_mode == "allow_discharge"
+
+
+# =========================================================================
+# The charge limit (optional charge_limit sequence)
+# =========================================================================
+
+
+CHARGE_LIMIT = [
+    {
+        "service": "number.set_value",
+        "entity_id": "number.battery_max_charge_power",
+        "data": {"value": "{{ power }}"},
+    }
+]
+
+
+class TestChargeLimit:
+    """The sequence behind the limit; when it runs is test_charge_limit_sender.py."""
+
+    def test_without_a_sequence_nothing_is_sent(self, inverter):
+        with patch.object(inverter, "_call_service") as call:
+            inverter.set_charge_limit(3000, 5000)
+            inverter.shutdown()
+        call.assert_not_called()
+
+    @patch("src.interfaces.ha_services.requests.post")
+    def test_the_limit_reaches_home_assistant_and_is_handed_back(
+        self, mock_post, default_config
+    ):
+        sent = threading.Event()
+        mock_post.side_effect = lambda *_, **__: sent.set() or Mock()
+        inverter = InverterHA({**default_config, "charge_limit": CHARGE_LIMIT})
+        inverter.set_charge_limit(3200.4, 5000)
+        assert sent.wait(5)
+        inverter.shutdown()
+        assert [call[1]["json"] for call in mock_post.call_args_list] == [
+            {"entity_id": "number.battery_max_charge_power", "value": 3200},
+            {"entity_id": "number.battery_max_charge_power", "value": 5000},
+        ]
+
+    @pytest.mark.parametrize(
+        "power, percent", [(10000, 100), (3200, 32), (50, 1), (0, 0)]
+    )
+    def test_the_limit_comes_in_watts_and_percent(self, default_config, power, percent):
+        inverter = InverterHA({**default_config, "charge_limit": CHARGE_LIMIT})
+        with patch.object(inverter, "_call_service", return_value=True) as call:
+            assert inverter._send_charge_limit(power, 10000) is True
+        call.assert_called_once_with(
+            CHARGE_LIMIT[0], {"power": power, "percent": percent}
+        )
+
+    @pytest.mark.parametrize("broken", ["[{", '["number.set_value"]', {"a": 1}, None])
+    def test_a_sequence_that_cannot_be_read_is_none(self, default_config, broken):
+        inverter = InverterHA({**default_config, "charge_limit": broken})
+        assert not inverter.charge_limit_sequence
+
+    @pytest.mark.parametrize("minutes, seconds", [(5, 300), (0, 0), (None, 0)])
+    def test_the_repeat_is_configured_in_minutes(self, default_config, minutes, seconds):
+        config = {**default_config, "charge_limit_repeat_minutes": minutes}
+        assert InverterHA(config)._charge_limit._repeat_s == seconds

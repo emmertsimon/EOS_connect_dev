@@ -9,6 +9,9 @@ can be used as an EOS Connect inverter.
 import logging
 
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
+from ..charge_limit_sender import (  # pylint: disable=relative-beyond-top-level
+    ChargeLimitSender,
+)
 from ..ha_services import (  # pylint: disable=relative-beyond-top-level
     call_service,
     parse_service_calls,
@@ -17,7 +20,7 @@ from ..ha_services import (  # pylint: disable=relative-beyond-top-level
 logger = logging.getLogger("__main__").getChild("InverterHA")
 
 
-class InverterHA(BaseInverter):
+class InverterHA(BaseInverter):  # pylint: disable=too-many-instance-attributes
     """
     Inverter implementation that controls batteries via Home Assistant service calls.
 
@@ -35,6 +38,8 @@ class InverterHA(BaseInverter):
         "charge_from_grid": [...],                  # Array of service call objects
         "avoid_discharge": [...],                   # Array of service call objects
         "discharge_allowed": [...],                 # Array of service call objects
+        "charge_limit": [...],                      # Optional, see set_charge_limit()
+        "charge_limit_repeat_minutes": 10,          # 0 = only when the limit changes
         "max_grid_charge_rate": 5000,               # In Watts
         "max_pv_charge_rate": 5000,                 # In Watts
     }
@@ -94,6 +99,17 @@ class InverterHA(BaseInverter):
             ),
         }
         self.current_mode = None
+
+        # Optional: a sequence that sets the battery's maximum charge power.
+        self.charge_limit_sequence = [
+            step
+            for step in self._parse_json_field(config.get("charge_limit", []))
+            if isinstance(step, dict)
+        ]
+        self._charge_limit = ChargeLimitSender(
+            self._send_charge_limit,
+            60 * int(config.get("charge_limit_repeat_minutes", 10) or 0),
+        )
 
         logger.info("[InverterHA] Initialized with URL: %s", self.url)
 
@@ -253,6 +269,30 @@ class InverterHA(BaseInverter):
         """
         if value:
             self._execute_sequence(self.mode_sequences["force_charge"])
+
+    def set_charge_limit(self, power_w, full_power_w):
+        """Pass the limit on through the ``charge_limit`` sequence, if there is one."""
+        if self.charge_limit_sequence:
+            self._charge_limit.set(power_w, full_power_w)
+
+    def release_charge_limit(self):
+        """Hand the battery's full charge power back, if a limit was ever set."""
+        self._charge_limit.hand_back()
+
+    def _send_charge_limit(self, power_w, full_power_w) -> bool:
+        """Run the sequence: ``{{ power }}`` in W, ``{{ percent }}`` of the full power."""
+        percent = 0
+        if power_w > 0 and full_power_w > 0:
+            # Whole percent, but a small limit is not the same as no charging.
+            percent = min(100, max(1, round(100.0 * power_w / full_power_w)))
+        return self._execute_sequence(
+            self.charge_limit_sequence, variables={"power": power_w, "percent": percent}
+        )
+
+    def shutdown(self):
+        """Hand the charge limit back, then close as every inverter does."""
+        self.release_charge_limit()
+        super().shutdown()
 
     def get_battery_info(self) -> dict:
         """Return battery info. HA does not provide direct battery data."""

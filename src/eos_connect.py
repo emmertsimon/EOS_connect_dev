@@ -36,6 +36,7 @@ from loop_error_log import LoopErrorLog
 from interfaces.base_control import (
     BaseControl,
     calculate_tgt_dc_charge_power,
+    charge_limit_for_mode,
     mode_uses_dc_charge_limit,
 )
 from interfaces.override_request import validate_mode_override
@@ -2527,6 +2528,19 @@ def change_control_state():
     state_changed = base_control.was_overall_state_changed_recently(consume=True)
     current_overall_state = base_control.get_current_overall_state_number()
     current_overall_state_text = base_control.get_current_overall_state()
+
+    if inverter_fronius_en:
+        # Every cycle, not only on a mode change: the limit follows the state of charge.
+        charge_limit_w = charge_limit_for_mode(
+            current_overall_state,
+            round(battery_interface.get_max_charge_power()),
+            tgt_dc_charge_power,
+        )
+        if charge_limit_w is not None:
+            inverter_interface.set_charge_limit(
+                charge_limit_w, config_manager.config["battery"]["max_charge_power_w"]
+            )
+
     if state_changed:
         logger.debug("[Main] Overall state changed recently")
         if inverter_fronius_en and mode_uses_dc_charge_limit(current_overall_state):
@@ -3327,6 +3341,10 @@ def _shutdown_all():
     that every way out of the process — Ctrl-C, SIGTERM, and the restart in the
     next step — goes through the same sequence instead of three near-copies.
     """
+    # First, because the scheduler may be in the middle of a solve that takes longer than
+    # a container is given to stop.
+    if inverter_interface is not None:
+        inverter_interface.release_charge_limit()
     optimization_scheduler.shutdown()
     base_control.shutdown()
     load_manager.shutdown()

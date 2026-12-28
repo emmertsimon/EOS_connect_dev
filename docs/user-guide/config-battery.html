@@ -210,6 +210,43 @@
                         Connect keeps it: at <code>battery.min_soc_percentage</code> (or the minimum set at
                         runtime) the battery goes back to covering the house only, and a manual
                         <em>discharge to grid</em> override ends.</p>
+
+                    <h3 id="charge-limit">The charge limit with Home Assistant</h3>
+                    <p>EOS Connect always knows how much the battery may take right now: the
+                        <a href="#charging-curve">charging curve</a>, the battery temperature and
+                        <code>inverter.max_pv_charge_rate</code>. With a Home Assistant inverter that only
+                        reaches grid charging, as part of the mode command. For PV charging, tell it with
+                        <code>inverter.charge_limit</code> how to set your inverter's maximum charge
+                        power:</p>
+                    <pre><code>[{"service": "number.set_value",
+  "entity_id": "number.battery_max_charge_power",
+  "data": {"value": "{{ power }}"}}]</code></pre>
+                    <ul>
+                        <li><strong><code>{{ power }}</code></strong> is the limit in watts,
+                            <strong><code>{{ percent }}</code></strong> the same as a share of
+                            <code>battery.max_charge_power_w</code>. An inverter that wants amps or
+                            another unit needs a small Home Assistant script that converts it.</li>
+                        <li><strong>Use a setting that only this sequence writes.</strong> If
+                            <code>inverter.charge_from_grid</code> sets its power in the same entity, the two
+                            overwrite each other.</li>
+                        <li><strong>When it is sent:</strong> when the limit moves by 100&nbsp;W or more, when
+                            charging stops or resumes, and every 10 minutes in between. Some inverters write
+                            such a setting to memory that wears out; for those set
+                            <code>inverter.charge_limit_repeat_minutes</code> to <code>0</code>, or call a script
+                            that writes only a changed value.</li>
+                        <li><strong>While charging from the grid</strong> the limit is what the battery takes, so it
+                            does not cut the grid charge power. Otherwise
+                            <code>inverter.max_pv_charge_rate</code> applies as well: it is 5000&nbsp;W unless you
+                            change it, so raise it if your battery charges faster from PV.</li>
+                        <li><strong>When EOS Connect stops</strong>, it sets
+                            <code>battery.max_charge_power_w</code> again. If that fails, or after a crash or a
+                            power cut, the last limit stays until EOS Connect is back.</li>
+                        <li><strong><code>eos.pv_battery_charge_control_enabled</code></strong> works with it too:
+                            the limit is then 0&nbsp;W while the plan does not want the battery to charge. As
+                            with the inverter mode, the last one stays while the optimizer has no new
+                            plan.</li>
+                    </ul>
+                    <p>Leave it empty if the inverter or another automation already looks after the limit.</p>
                     <div data-schema-section="inverter"></div>
                 </div>
 

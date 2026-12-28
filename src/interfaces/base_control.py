@@ -88,6 +88,23 @@ def calculate_tgt_dc_charge_power(
     return hard_cap_w
 
 
+def charge_limit_for_mode(
+    overall_state: int, battery_max_charge_w: float, tgt_dc_charge_power_w: float
+):
+    """The charge limit for an inverter that takes one on its own, None for none yet.
+
+    In the modes with a DC charge limit it is that limit. While charging from the grid it
+    is what the battery takes: the grid power is part of the mode command and must not be
+    cut a second time, by the PV limit. The same while discharging into the grid, where
+    nothing is charged. Before the first plan there is no mode and no limit.
+    """
+    if overall_state < 0:
+        return None
+    if mode_uses_dc_charge_limit(overall_state):
+        return tgt_dc_charge_power_w
+    return battery_max_charge_w
+
+
 class BaseControl:
     """
     BaseControl is a class that manages the state and demands of a control system.

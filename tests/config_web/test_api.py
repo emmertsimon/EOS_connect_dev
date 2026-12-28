@@ -1722,3 +1722,18 @@ class TestChargingCurvePoints:
         ]
         assert client.store.get("battery.capacity_wh") == 9000
         assert client.store.get("battery.charging_curve_points") in (None, "")
+
+
+@pytest.mark.parametrize("calls, status", [
+    ('[{"service": "number.set_value", "data": {"value": "{{ power }}"}}]', 200),
+    ([], 200),
+    ('{"service": "number.set_value"}', 422),
+    ('[{"entity_id": "number.x"}]', 422),
+])
+def test_the_charge_limit_calls_are_checked_on_save(client, calls, status):
+    response = client.put(
+        "/api/config/",
+        data=json.dumps({"inverter.charge_limit": calls}),
+        content_type="application/json",
+    )
+    assert response.status_code == status

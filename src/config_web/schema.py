@@ -977,7 +977,7 @@ _ALL_FIELDS: list[FieldDef] = [
         section="eos",
         level="expert",
         description="Enable PV-to-battery charge control from optimizer dc_charge signal"
-        + " (Fronius Gen24 only)",
+        + " (Fronius Gen24, or Home Assistant with a charge_limit sequence)",
         labels=["experimental"],
         help_url="config-optimizer.html#eos",
         display_group="Advanced",
@@ -2621,6 +2621,40 @@ _ALL_FIELDS: list[FieldDef] = [
         ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
+        depends_on={"inverter.type": ["homeassistant"]},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="inverter.charge_limit",
+        field_type="json",
+        default=[],
+        section="inverter",
+        level="standard",
+        description=(
+            "Optional array of Home Assistant service calls that set the battery's"
+            " maximum charge power, so the charging curve and the battery temperature"
+            " limit PV charging too; {{ power }} is the limit in W, {{ percent }} the"
+            " same in % of the battery's maximum charge power"
+        ),
+        labels=["restart_required"],
+        help_url="config-battery.html#charge-limit",
+        depends_on={"inverter.type": ["homeassistant"]},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="inverter.charge_limit_repeat_minutes",
+        field_type="int",
+        default=10,
+        section="inverter",
+        level="expert",
+        description=(
+            "Send the current charge limit again after this many minutes - an inverter"
+            " can lose a setting. 0 = only when the limit changes, for inverters that"
+            " store every write permanently. A call that failed is always tried again"
+        ),
+        labels=["restart_required"],
+        help_url="config-battery.html#charge-limit",
+        validation={"min": 0, "max": 1440},
         depends_on={"inverter.type": ["homeassistant"]},
         display_group="Home Assistant Service Calls",
     ),

@@ -1737,6 +1737,7 @@ def _validate_updates(data: dict) -> list[dict]:
 # wrong with it, or ''.
 _CONTENT_VALIDATORS = {
     "battery.charging_curve_points": validate_curve_text,
+    "inverter.charge_limit": service_calls_error,
     "managed_loads.power_curve": validate_power_curve_text,
     "managed_loads.modulation_cop": validate_modulation_text,
     "managed_loads.setpoint_steps": setpoint_steps_error,

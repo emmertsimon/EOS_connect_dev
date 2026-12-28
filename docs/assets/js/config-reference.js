@@ -56,6 +56,7 @@
         "pv-forecast-evcc": "PV Forecast via EVCC",
         "pv-autoscaling": "PV Auto-Scaling",
         "inverter": "Inverter",
+        "charge-limit": "Charge Limit with Home Assistant",
         "evcc": "EVCC",
         "mqtt": "MQTT",
         "system": "System",

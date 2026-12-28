@@ -136,6 +136,11 @@ class BaseInverterTestSuite:
                 getattr(inverter_instance, method_name)
             ), f"{method_name} must be callable"
 
+    def test_takes_a_charge_limit(self, inverter_instance):
+        """The control loop hands every inverter the charge limit, wanted or not."""
+        inverter_instance.set_charge_limit(3000, 5000)
+        inverter_instance.release_charge_limit()
+
     # =========================================================================
     # Capability Tests
     # =========================================================================
